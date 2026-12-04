@@ -220,7 +220,9 @@ def main(argv: list[str] | None = None) -> int:
         if opened:
             # We are back on the idalib main thread after serve(). A remote
             # exclusive shutdown may explicitly request that changes be discarded.
-            save = server.save_on_shutdown if server is not None else True
+            # If initialization failed before the server started, never
+            # rewrite the user's database.
+            save = server.save_on_shutdown if server is not None else False
             closing_path = Path(
                 ida_loader.get_path(ida_loader.PATH_TYPE_IDB) or input_path
             )

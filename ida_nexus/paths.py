@@ -144,3 +144,13 @@ def idalib_only() -> bool:
 BOOTSTRAP_SCRIPT = (
     Path(__file__).resolve().with_name("_bootstrap") / "ida_nexus_bootstrap.py"
 )
+
+
+def resolve_or_keep(path: str) -> str:
+    """Resolve a path, keeping it as stored if the volume is inaccessible."""
+    if not path:
+        return ""
+    try:
+        return str(Path(path).resolve())
+    except OSError:
+        return path

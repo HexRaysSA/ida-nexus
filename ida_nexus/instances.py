@@ -29,6 +29,14 @@ def discover_databases(timeout: float = 1.0) -> list[DiscoveredDatabase]:
     return scan_instances(timeout=timeout)
 
 
+def _path_exists(path: str) -> bool:
+    """Whether ``path`` exists; an inaccessible volume counts as missing."""
+    try:
+        return Path(path).exists()
+    except OSError:
+        return False
+
+
 def reachable_path(instance: DatabaseInstance) -> str:
     """A path ``open_database`` can reach this instance through.
 
@@ -37,7 +45,7 @@ def reachable_path(instance: DatabaseInstance) -> str:
     """
     if (
         instance.exe_path
-        and Path(instance.exe_path).exists()
+        and _path_exists(instance.exe_path)
         and (
             instance.backend == "gui"
             or idb_key(expected_idb_path(instance.exe_path)) == instance.idb_key

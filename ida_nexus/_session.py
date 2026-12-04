@@ -17,7 +17,6 @@ import sys
 import traceback
 import types
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 from ._launch import _disarm_startup_cleanup
@@ -30,6 +29,7 @@ from ._runtime import (
     reconcile_autoanalysis_state,
 )
 from ._server import DEFAULT_LEASE_GRACE_SECONDS, NexusHTTPServer
+from .paths import resolve_or_keep
 
 
 def add_lifecycle_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -77,10 +77,7 @@ def current_database_paths() -> tuple[str, str]:
 
     idb_path = ida_loader.get_path(ida_loader.PATH_TYPE_IDB) or ""
     exe_path = ida_nalt.get_input_file_path() or ""
-    return (
-        str(Path(idb_path).resolve()) if idb_path else "",
-        str(Path(exe_path).resolve()) if exe_path else "",
-    )
+    return resolve_or_keep(idb_path), resolve_or_keep(exe_path)
 
 
 def save_current_database() -> str:

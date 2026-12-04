@@ -13,13 +13,13 @@ import warnings
 from collections import deque
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout, suppress
-from pathlib import Path
 from typing import Any
 from weakref import WeakSet
 
 from ._registry import BackendName, _event_origin_id
 from ._suggest import add_attribute_hints
 from .models import DatabaseChangeEvent, PythonExecutionResult
+from .paths import resolve_or_keep
 
 DEFAULT_TIMEOUT_SECONDS = 60.0
 SAVE_TIMEOUT_SECONDS = 300.0
@@ -1038,7 +1038,7 @@ class IDARuntime:
                     "IDA failed to save the database",
                     status=500,
                 )
-            return {"saved": True, "idb_path": str(Path(path).resolve())}
+            return {"saved": True, "idb_path": resolve_or_keep(path)}
 
         return self._run_sync(
             save,
