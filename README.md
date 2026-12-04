@@ -24,6 +24,11 @@ opens the database itself and plugins find the packages hcli installed for
 them. `DatabaseOpenOptions(gui=True)` opens a new database in the IDA GUI
 instead; that window belongs to the user and stays open when clients leave.
 
+If the plugin is installed but IDA's Python cannot import its packages, opening
+fails with the traceback and an update hint rather than falling back to idalib.
+Startup errors include the paths and recent contents of the worker log and a
+separate stdout/stderr log under the Nexus state directory's `logs/`.
+
 Without the plugin, workers run through idalib in the client's own Python, so
 plugins that need packages installed for IDA cannot load there. Set
 `IDA_NEXUS_IDALIB_ONLY=1` to force that mode and never start `idat` or `ida`.

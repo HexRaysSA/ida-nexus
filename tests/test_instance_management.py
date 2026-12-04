@@ -1446,6 +1446,8 @@ def test_native_startup_failure_reads_child_cwd_log(
         "from pathlib import Path\n"
         "log = next(arg[2:] for arg in sys.argv[1:] if arg.startswith('-L'))\n"
         "Path(log).write_text('native child failed while opening database')\n"
+        "print('IDAPython startup stdout', flush=True)\n"
+        "print('IDAPython startup stderr', file=sys.stderr, flush=True)\n"
         "sys.exit(7)\n"
     )
     executable.chmod(0o700)
@@ -1483,6 +1485,48 @@ def test_native_startup_failure_reads_child_cwd_log(
     assert "native child failed while opening database" in str(error.value)
     assert "unrelated parent log" not in str(error.value)
     assert parent_log.read_text() == "unrelated parent log"
+    assert "IDAPython startup stdout" in str(error.value)
+    assert "IDAPython startup stderr" in str(error.value)
+    assert str(spawned.log_path) in str(error.value)
+    assert str(spawned.console_log_path) in str(error.value)
+
+
+def test_startup_timeout_reports_real_child_stderr(tmp_path: Path) -> None:
+    console_log = tmp_path / "worker.console.log"
+    with console_log.open("wb") as console:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; "
+                    "print('IDAPython initialization stalled', file=sys.stderr, flush=True); "
+                    "print('ready', flush=True); sys.stdin.read()"
+                ),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=console,
+            env=dict(os.environ),
+        )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline() == b"ready\n"
+        spawned = resolver_mod.SpawnedWorker(
+            process,
+            tmp_path / "worker.log",
+            "abcdef",
+            console_log_path=console_log,
+        )
+        with pytest.raises(WorkerStartError) as error:
+            resolver_mod._await_ready(
+                spawned, str(tmp_path / "sample.i64"), time.monotonic() + 0.05
+            )
+        assert "timed out" in str(error.value)
+        assert "IDAPython initialization stalled" in str(error.value)
+        assert str(console_log) in str(error.value)
+    finally:
+        process.communicate(timeout=10)
 
 
 def test_await_ready_accepts_console_launcher_child_pid(tmp_path: Path) -> None:

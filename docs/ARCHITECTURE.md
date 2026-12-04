@@ -51,6 +51,7 @@ connection expresses one client's interest in an already-running database.
   instances/<record-id>.lock       held for the instance lifetime
   spawn/<idb-key>.lock             serializes worker creation
   logs/<suffix>.log                worker output (idalib stdout/stderr, or IDA's -L log)
+  logs/<suffix>.console.log        child stdout/stderr from process creation onward
   sessions/                         adapter-owned semantic sessions (IDA MCP)
 ```
 
@@ -185,8 +186,10 @@ The `idat` and `ida` hosts run in IDA's own Python, where hcli installs the
 packages plugins depend on. Their environment drops the client's virtualenv
 (`VIRTUAL_ENV` and venv directories on `PATH`), because IDAPython would adopt
 it otherwise; `IDAPYTHON_VENV_EXECUTABLE`, IDA's documented binding, is left
-alone. The bootstrap fails with an update hint when IDA's Python has no
-usable ida-nexus. In `idat` the session saves the database itself before
+alone. When IDA's Python cannot import ida-nexus (or, headless, ida-domain),
+the bootstrap prints the traceback and an update hint and exits. There is
+deliberately no idalib fallback: an installed plugin that cannot load is a
+broken install the user should see and report. In `idat` the session saves the database itself before
 releasing its registration and then lets IDA exit without writing again, so a
 client that reopens the IDB immediately finds a complete packed base.
 
@@ -202,8 +205,11 @@ surfaces.
 
 The spawn lock is held until the child becomes ready or fails. Startup waiting
 checks `Popen.poll()` without mistaking a successful Windows launcher handoff
-for worker exit, and includes the tail of `logs/<record-id>.log` when startup
-fails, so import, licensing, and IDA load failures are reported directly. If a
+for worker exit. When startup fails, the error includes the paths and bounded
+tails of both the worker log and its console log, so import, licensing, and IDA
+load failures are reported directly. The console log is kept separate from
+IDA's `-L` file so the two writers never share a file offset, and it captures
+failures from before Python initializes. If a
 managed worker crosses its zero-lease shutdown boundary between resolution and
 the SSE handshake, `DatabaseHandle.open()` resolves once more before failing.
 

@@ -56,6 +56,7 @@ class SpawnedWorker:
     record_suffix: str
     backend: BackendName = "idalib"
     startup_guard: Path | None = None
+    console_log_path: Path | None = None
 
 
 WorkerSpawner = Callable[
@@ -147,6 +148,9 @@ def spawn_worker(
     backend, executable = select_backend(gui=options.gui)
     suffix = os.urandom(3).hex()
     log_path = ensure_private_directory(LOG_DIR) / f"{suffix}.log"
+    # Separate from IDA's -L file so the two writers never share an offset,
+    # and present from process creation so pre-Python failures are visible.
+    console_log_path = log_path.with_suffix(".console.log")
     # Preserve the caller's environment selection; add only the private
     # launch guard below, after host-specific environment preparation.
     spawn_environment: _SpawnEnvironment = {}
@@ -214,19 +218,23 @@ def spawn_worker(
         popen_options["env"] = environment
     environment[_STARTUP_GUARD_ENV] = str(startup_guard)
     try:
-        process: Any = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=False,
-            **popen_options,
-        )
+        fd = os.open(console_log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "ab") as console:
+            process: Any = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=console,
+                stderr=subprocess.STDOUT,
+                text=False,
+                **popen_options,
+            )
     except BaseException:
         with suppress(OSError):
             startup_guard.unlink(missing_ok=True)
         raise
-    return SpawnedWorker(process, log_path, suffix, backend, startup_guard)
+    return SpawnedWorker(
+        process, log_path, suffix, backend, startup_guard, console_log_path
+    )
 
 
 def _log_tail(path: Path, limit: int = 16 * 1024) -> str:
@@ -238,6 +246,18 @@ def _log_tail(path: Path, limit: int = 16 * 1024) -> str:
             return file.read().decode("utf-8", errors="replace").strip()
     except OSError:
         return ""
+
+
+def _startup_diagnostics(spawned: SpawnedWorker) -> str:
+    sections = []
+    for label, path in (
+        ("Worker log", spawned.log_path),
+        ("Worker stdout/stderr", spawned.console_log_path),
+    ):
+        if path is not None:
+            tail = _log_tail(path)
+            sections.append(f"{label}: {path}" + (f"\n{tail}" if tail else ""))
+    return "\n\n".join(sections)
 
 
 def _scan_until(
@@ -263,7 +283,7 @@ def _launcher_exit_is_fatal(returncode: int, platform: str) -> bool:
 def _await_ready(
     spawned: SpawnedWorker, expected_idb: str, deadline: float
 ) -> DatabaseInstance:
-    process, log_path, backend = spawned.process, spawned.log_path, spawned.backend
+    process, backend = spawned.process, spawned.backend
     expected_key = idb_key(expected_idb)
     # Launcher and worker PIDs may differ, and unrelated workers in different
     # PID namespaces may share a numeric PID. Only the random suffix passed
@@ -275,12 +295,10 @@ def _await_ready(
     while True:
         now = time.monotonic()
         if now >= deadline:
-            tail = _log_tail(log_path)
             message = f"timed out waiting for {backend} worker {process.pid}"
             if last_detail:
                 message += f": {last_detail}"
-            if tail:
-                message += f"\n\n{tail}"
+            message += f"\n\n{_startup_diagnostics(spawned)}"
             raise WorkerStartError(message)
 
         try:
@@ -320,10 +338,8 @@ def _await_ready(
             and not matched_record
             and (backend != "idalib" or _launcher_exit_is_fatal(returncode, os.name))
         ):
-            tail = _log_tail(log_path)
             message = f"{backend} worker {process.pid} exited with status {returncode}"
-            if tail:
-                message += f"\n\n{tail}"
+            message += f"\n\n{_startup_diagnostics(spawned)}"
             raise WorkerStartError(message)
 
         time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))

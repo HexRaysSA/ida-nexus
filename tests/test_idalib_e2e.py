@@ -1092,9 +1092,33 @@ def test_missing_nexus_in_idas_python_fails_with_an_update_hint(
         DatabaseHandle.open(
             str(source), options=DatabaseOpenOptions(startup_timeout=60)
         )
-    assert "missing or too old in IDA's Python" in str(error.value)
-    assert "hcli plugin upgrade" in str(error.value)
+    message = str(error.value)
+    assert "missing or too old in IDA's Python" in message
+    assert "No module named 'ida_nexus'" in message
+    assert "IDAPYTHON_VENV_EXECUTABLE" in message
+    assert "hcli plugin upgrade" in message
     assert probe_database_state(source)["state"] != "in_use"
+
+
+def test_early_python_failure_reports_stderr_and_log_path(
+    source, tmp_path, worker_backend
+):
+    if worker_backend != "idalib":
+        pytest.skip("native IDA deliberately removes PYTHONHOME")
+    environment = {**os.environ, "PYTHONHOME": str(tmp_path / "missing-python-home")}
+    before = source.read_bytes()
+    with pytest.raises(WorkerStartError) as error:
+        DatabaseHandle.open(
+            str(source),
+            options=DatabaseOpenOptions(worker_env=environment, startup_timeout=20),
+        )
+    message = str(error.value)
+    assert "Fatal Python error" in message
+    assert "encodings" in message
+    assert "Worker stdout/stderr:" in message
+    assert ".console.log" in message
+    assert source.read_bytes() == before
+    assert list(tmp_path.glob(source.name + "*")) == [source]
 
 
 # ---------------------------------------------------------------- GUI
