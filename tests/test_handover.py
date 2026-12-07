@@ -173,6 +173,62 @@ def test_force_shutdown_succeeds_for_managed_and_unmanaged_headless(
             server.release_registration()
 
 
+def test_force_shutdown_cancels_active_operation_without_operation_id(
+    tmp_path: Path,
+) -> None:
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    class _BlockingBackend(_FakeBackend):
+        def execute_python(self, *args: Any, **kwargs: Any) -> Any:
+            started.set()
+            cancelled.wait(timeout=5.0)
+            return {"result": None, "stdout": "", "stderr": ""}
+
+        def cancel_active(self) -> None:
+            super().cancel_active()
+            cancelled.set()
+
+    shutdown_event = threading.Event()
+    backend = _BlockingBackend()
+    server = NexusHTTPServer(
+        backend,
+        InstanceIdentity(
+            str(tmp_path / "busy.i64"), "", backend="idalib", managed=True
+        ),
+        AnalysisState(),
+        tmp_path,
+        on_shutdown=shutdown_event.set,
+    )
+    server.start()
+    try:
+        assert server.port is not None
+        worker_thread = threading.Thread(
+            target=_post_json,
+            args=(server.port, server.token, "/execute_python", {"code": "1 + 1"}),
+            daemon=True,
+        )
+        worker_thread.start()
+        assert started.wait(timeout=5.0)
+
+        status, payload = _post_json(
+            server.port,
+            server.token,
+            "/shutdown_database",
+            {"save": True, "force": True},
+        )
+        assert status == 200
+        assert payload["ok"] is True
+        assert cancelled.wait(timeout=5.0)
+        assert backend.cancelled is True
+        assert shutdown_event.wait(timeout=5.0)
+        worker_thread.join(timeout=5.0)
+    finally:
+        cancelled.set()
+        server.stop()
+        server.release_registration()
+
+
 def test_force_shutdown_rejected_for_gui_and_invalid_type(tmp_path: Path) -> None:
     server = NexusHTTPServer(
         _FakeBackend(),

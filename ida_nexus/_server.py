@@ -123,6 +123,7 @@ class NexusHTTPServer:
         self._foreground_waiters = 0
         self._running_lease_id: str | None = None
         self._running_operation_id: str | None = None
+        self._operation_running = False
         self._pending_operations: set[tuple[str | None, str]] = set()
         self._cancelled_operations: set[tuple[str | None, str]] = set()
         self._stream_stop = threading.Event()
@@ -589,8 +590,15 @@ class NexusHTTPServer:
                             "The operation was cancelled",
                             status=409,
                         )
+                    if self._draining or self._shutdown_requested:
+                        raise APIError(
+                            "instance_draining",
+                            "The instance is shutting down",
+                            status=503,
+                        )
                     self._running_lease_id = lease_id
                     self._running_operation_id = operation_id
+                    self._operation_running = True
                 try:
                     return operation()
                 finally:
@@ -601,6 +609,7 @@ class NexusHTTPServer:
                         ):
                             self._running_lease_id = None
                             self._running_operation_id = None
+                        self._operation_running = False
                         self._activity.notify_all()
             finally:
                 self._backend_lock.release()
@@ -666,7 +675,7 @@ class NexusHTTPServer:
                         status=409,
                     )
             else:
-                cancel_active = self._running_operation_id is not None
+                cancel_active = self._operation_running
             self._shutdown_requested = True
             self._save_on_shutdown = save
         if cancel_active:
