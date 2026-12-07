@@ -142,6 +142,11 @@ def idalib_only() -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+# Set in headless worker processes (idalib and idat) so the installed GUI plugin
+# skips initialization immediately, even when IDA_IS_INTERACTIVE was inherited.
+WORKER_ENV_VAR = "IDA_NEXUS_WORKER"
+
+
 BOOTSTRAP_SCRIPT = (
     Path(__file__).resolve().with_name("_bootstrap") / "ida_nexus_bootstrap.py"
 )
