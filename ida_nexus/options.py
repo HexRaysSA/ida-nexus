@@ -25,6 +25,12 @@ class DatabaseOpenOptions:
     ``idle_timeout`` optionally releases only this client's managed-idalib
     lease after inactivity; it is ignored for GUI and unmanaged instances.
     ``keepalive`` instead delays worker shutdown after the lease is released.
+    ``lease`` defaults to True and opens a persistent SSE client lease.
+    Setting ``lease=False`` attaches without opening a lease socket or
+    background monitor thread for short stateless RPC calls where lease-scoped
+    cancellation and disconnect monitoring are not needed; it requires
+    ``spawn=False`` and cannot be combined with ``keepalive`` or
+    ``idle_timeout``.
     ``image_base`` is a byte address and must be 16-byte aligned.
 
     ``gui`` opens a new database in the IDA GUI instead of a headless worker.
@@ -73,8 +79,18 @@ class DatabaseOpenOptions:
     windows_dir: str | Path | None = None
     no_segmentation: bool = False
     debug_flags: int | tuple[str, ...] = 0
+    lease: bool = True
 
     def __post_init__(self) -> None:
+        if not isinstance(self.lease, bool):
+            raise TypeError("lease must be a boolean")
+        if not self.lease:
+            if self.spawn:
+                raise ValueError("lease=False requires spawn=False")
+            if self.keepalive != 0:
+                raise ValueError("keepalive requires lease=True")
+            if self.idle_timeout is not None:
+                raise ValueError("idle_timeout requires lease=True")
         if not math.isfinite(self.startup_timeout) or self.startup_timeout <= 0:
             raise ValueError("startup_timeout must be a positive finite number")
         if (

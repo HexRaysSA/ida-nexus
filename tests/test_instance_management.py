@@ -1511,7 +1511,7 @@ def test_startup_timeout_reports_real_child_stderr(tmp_path: Path) -> None:
         )
     try:
         assert process.stdout is not None
-        assert process.stdout.readline() == b"ready\n"
+        assert process.stdout.readline().rstrip(b"\r\n") == b"ready"
         spawned = resolver_mod.SpawnedWorker(
             process,
             tmp_path / "worker.log",

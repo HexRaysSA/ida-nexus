@@ -1,20 +1,18 @@
 import errno
 import glob
 import hashlib
+import http.client
 import json
 import math
 import os
 import socket
 import sys
-import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, Self
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
 from ida_nexus.paths import STATE_DIR
 
@@ -287,6 +285,8 @@ class InstanceRegistration:
             managed=self.identity.managed,
             started_at=time.time(),
         )
+        import tempfile
+
         target = self.directory / f"{self.record_id}.json"
         fd, temporary_name = tempfile.mkstemp(
             dir=self.directory,
@@ -412,8 +412,7 @@ def load_registry_entry(path: str | os.PathLike[str]) -> DatabaseInstance:
 
 
 def _is_timeout(error: BaseException) -> bool:
-    reason = error.reason if isinstance(error, URLError) else error
-    return isinstance(reason, (TimeoutError, socket.timeout))
+    return isinstance(error, (TimeoutError, socket.timeout))
 
 
 def probe_health(
@@ -428,23 +427,29 @@ def probe_health(
             ),
         )
 
-    request = Request(
-        f"http://{HOST}:{entry.port}/health",
-        headers={
-            "Accept": "application/json",
-            "Authorization": f"Bearer {entry._token}",
-        },
-        method="GET",
-    )
+    connection = http.client.HTTPConnection(HOST, entry.port, timeout=timeout)
     try:
-        with urlopen(request, timeout=timeout) as response:
+        connection.request(
+            "GET",
+            "/health",
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Bearer {entry._token}",
+                "Connection": "close",
+            },
+        )
+        response = connection.getresponse()
+        try:
             body = response.read()
-            if response.status != 200:
-                return False, f"HTTP {response.status}"
-    except HTTPError as exc:
-        return False, f"HTTP {exc.code}"
-    except (URLError, OSError) as exc:
+            status = response.status
+        finally:
+            response.close()
+    except (http.client.HTTPException, OSError) as exc:
         return False, "timeout" if _is_timeout(exc) else str(exc)
+    finally:
+        connection.close()
+    if status != 200:
+        return False, f"HTTP {status}"
     try:
         payload = json.loads(body)
     except (UnicodeDecodeError, json.JSONDecodeError):

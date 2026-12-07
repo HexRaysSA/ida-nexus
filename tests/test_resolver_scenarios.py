@@ -313,8 +313,9 @@ def test_launch_guard_preserves_worker_environment_and_directory_policy(
         lambda *_a, **_k: [sys.executable, "-c", script, str(report)],
     )
     environment = {"NEXUS_PINNED": "yes"}
-    if "SYSTEMROOT" in os.environ:
-        environment["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    for key in ("SYSTEMROOT", "APPDATA"):
+        if key in os.environ:
+            environment[key] = os.environ[key]
     spawned = resolver.spawn_worker(
         str(source),
         expected_idb_path(source),

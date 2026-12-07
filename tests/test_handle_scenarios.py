@@ -10,7 +10,12 @@ from test_manager_scenarios import (
 )
 
 import ida_nexus.handle as handle_module
-from ida_nexus import DatabaseHandle, NexusConnectionError, RemoteError
+from ida_nexus import (
+    DatabaseHandle,
+    DatabaseOpenOptions,
+    NexusConnectionError,
+    RemoteError,
+)
 
 
 @pytest.mark.parametrize("second_fails", [False, True])
@@ -153,3 +158,154 @@ def test_invalid_or_failed_rpc_reply_does_not_poison_lease(
                 assert error.value.details == {"retryable": False}
         assert handle.connected
         assert handle.execute_python("still usable")["result"]["code"] == "still usable"
+
+
+def test_close_reuses_idle_rpc_connection_for_release_lease(databases, monkeypatch):
+    server, _, _ = databases()
+    handle = DatabaseHandle.attach(server.entry)
+    try:
+        assert handle.execute_python("warm")["result"]["code"] == "warm"
+        assert handle._rpc_connection is not None
+        assert server._active_leases == 1
+
+        def forbid_new_connection(*_args, **_kwargs):
+            pytest.fail("_release_remote_lease should reuse idle _rpc_connection")
+
+        monkeypatch.setattr(
+            handle_module.http.client, "HTTPConnection", forbid_new_connection
+        )
+        handle.close()
+        assert server._active_leases == 0
+    finally:
+        handle.close()
+
+
+def test_close_falls_back_to_fresh_connection_when_reused_socket_drops(
+    databases, monkeypatch
+):
+    server, _, _ = databases()
+    handle = DatabaseHandle.attach(server.entry)
+    try:
+        assert handle.execute_python("warm")["result"]["code"] == "warm"
+        connection = handle._rpc_connection
+        assert connection is not None
+
+        def fail_request(*_args, **_kwargs):
+            raise http.client.RemoteDisconnected("idle socket closed")
+
+        monkeypatch.setattr(connection, "request", fail_request)
+        handle.close()
+        assert server._active_leases == 0
+    finally:
+        handle.close()
+
+
+def test_stateless_handle_skips_sse_lease_and_runs_rpcs(databases, monkeypatch):
+    server, path, _ = databases()
+
+    def forbid_lease(*_args, **_kwargs):
+        pytest.fail("stateless handle must not open an SSE lease")
+
+    monkeypatch.setattr(DatabaseHandle, "_open_lease", forbid_lease)
+
+    with DatabaseHandle.open(
+        str(path),
+        options=DatabaseOpenOptions(spawn=False, lease=False),
+    ) as handle:
+        assert handle.leased is False
+        assert handle.connected is True
+        assert handle._lease_connection is None
+        assert handle._lease_thread is None
+        assert server._active_leases == 0
+
+        assert handle.execute_python("stateless")["result"]["code"] == "stateless"
+        connection = handle._rpc_connection
+        assert connection is not None
+        assert handle.poll_autoanalysis()["complete"] is False
+        assert handle.wait_autoanalysis()["complete"] is True
+        assert handle.save_database()["saved"] is True
+        assert handle._rpc_connection is connection
+
+        assert handle.owns_event({"origin_id": None}) is False
+        assert handle.cancel_operation("op-1") is False
+        with pytest.raises(ValueError, match="leased"):
+            handle.execute_python("x = 1", persist_globals=True)
+        with pytest.raises(ValueError, match="leased"):
+            handle.shutdown_database()
+        with pytest.raises(ValueError, match="event origin"):
+            _ = handle.event_origin_id
+        with pytest.raises(ValueError, match="leased"):
+            handle.set_disconnect_callback(lambda *_a: None)
+
+    assert handle.connected is False
+    assert server._active_leases == 0
+
+
+def test_stateless_options_validation(databases):
+    server, path, _ = databases()
+    with pytest.raises(ValueError, match="spawn=False"):
+        DatabaseOpenOptions(lease=False)
+    with pytest.raises(ValueError, match="keepalive"):
+        DatabaseOpenOptions(spawn=False, lease=False, keepalive=1.0)
+    with pytest.raises(ValueError, match="idle_timeout"):
+        DatabaseOpenOptions(spawn=False, lease=False, idle_timeout=1.0)
+    with pytest.raises(ValueError, match="on_disconnect"):
+        DatabaseHandle.open(
+            str(path),
+            options=DatabaseOpenOptions(spawn=False, lease=False),
+            on_disconnect=lambda *_a: None,
+        )
+    with pytest.raises(ValueError, match="keepalive"):
+        DatabaseHandle.attach(server.entry, lease=False, keepalive=1.0)
+    with pytest.raises(ValueError, match="idle_timeout"):
+        DatabaseHandle.attach(server.entry, lease=False, idle_timeout=1.0)
+    with pytest.raises(ValueError, match="on_disconnect"):
+        DatabaseHandle.attach(server.entry, lease=False, on_disconnect=lambda *_a: None)
+
+
+def test_cli_python_one_shot_cancels_remote_operation_on_interrupt(
+    databases, monkeypatch
+):
+    import threading
+
+    from test_instance_management import StaticBackend
+
+    from ida_nexus.cli import python as cli_python
+
+    class BlockingBackend(StaticBackend):
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.cancelled = threading.Event()
+
+        def execute_python(self, code, *args, **kwargs):
+            del code, args, kwargs
+            self.started.set()
+            assert self.cancelled.wait(5), "interrupted CLI did not cancel operation"
+            raise RuntimeError("cancelled")
+
+        def cancel_active(self) -> None:
+            self.cancelled.set()
+
+    backend = BlockingBackend()
+    server, path, _ = databases(backend=backend)
+    real_execute = DatabaseHandle.execute_python
+
+    def interrupted_execute(self, *args, **kwargs):
+        result_box: list[BaseException] = []
+
+        def run_rpc() -> None:
+            try:
+                real_execute(self, *args, **kwargs)
+            except BaseException as exc:  # noqa: BLE001 -- expected cancel/close error
+                result_box.append(exc)
+
+        worker = threading.Thread(target=run_rpc, daemon=True)
+        worker.start()
+        assert backend.started.wait(2)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(DatabaseHandle, "execute_python", interrupted_execute)
+    with pytest.raises(KeyboardInterrupt):
+        cli_python.main([str(path), "-c", "while True: pass"])
+    assert backend.cancelled.wait(2)
+    assert server._active_leases == 0

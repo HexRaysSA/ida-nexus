@@ -127,3 +127,56 @@ def test_failed_health_probe_blocks_live_owner_without_reaping(published, monkey
     assert found[0].detail is not None
     assert "identity mismatch" in found[0].detail
     assert registration.registry_path.exists()
+
+
+def test_probe_health_reports_http_status_timeout_and_success(tmp_path):
+    from dataclasses import replace
+
+    from test_instance_management import StaticBackend
+
+    from ida_nexus._runtime import AnalysisState
+    from ida_nexus._server import NexusHTTPServer
+
+    server = NexusHTTPServer(
+        StaticBackend(),
+        InstanceIdentity(str(tmp_path / "db.i64"), "", "idalib", managed=False),
+        AnalysisState(),
+        tmp_path / "registry",
+        token="secret-token",
+    )
+    server.start()
+    try:
+        assert server.entry is not None
+        assert registry.probe_health(server.entry) == (True, None)
+
+        bad_token = replace(server.entry, _token="wrong-token")
+        assert registry.probe_health(bad_token) == (False, "HTTP 401")
+
+        bad_identity = replace(server.entry, pid=server.entry.pid + 1)
+        ok, detail = registry.probe_health(bad_identity)
+        assert not ok
+        assert detail == "health identity did not match the registry entry"
+    finally:
+        server.stop()
+        server.release_registration()
+
+    ok, detail = registry.probe_health(server.entry or bad_token, timeout=0.5)
+    assert not ok
+    assert detail is not None
+
+
+def test_probe_health_reports_timeout_cleanly(published, monkeypatch):
+    _registration, entry = published
+
+    class TimeoutConnection:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def request(self, *_a, **_k):
+            raise TimeoutError("timed out")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(registry.http.client, "HTTPConnection", TimeoutConnection)
+    assert registry.probe_health(entry, timeout=0.1) == (False, "timeout")

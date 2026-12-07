@@ -245,8 +245,9 @@ Important routes are:
 | `GET /poll_autoanalysis` | Observe initial IDA autoanalysis without enabling or advancing it. |
 | `GET` or `POST /wait_autoanalysis` | Wait for autoanalysis; POST accepts a timeout. |
 
-Closing a client handle uses a separate control connection to release only its
-identified lease, then closes its local connections. A separate low-level
+Closing an idle leased handle reuses its open HTTP/1.1 RPC connection (falling
+back to a fresh control connection if the RPC socket is busy or stale) to
+release only its identified lease, then closes its local connections. A separate low-level
 shutdown route is available only for a managed idalib worker whose requesting
 lease is exclusive; GUI and shared instances reject it. Ordinary RPCs carry
 that lease identity so orphaned execution can be cancelled. The reusable
@@ -407,7 +408,9 @@ protocol bump; it must not silently reinterpret an existing field.
 ## Shared leases and managed shutdown
 
 Each `DatabaseHandle` owns one authenticated SSE lease connection in addition
-to its on-demand RPC connection. A handle is indefinite by default; a positive
+to its on-demand RPC connection by default; short-lived stateless callers may
+opt out with `lease=False` (requiring `spawn=False` on `DatabaseOpenOptions`)
+to run unleased RPCs without opening an SSE socket or monitor thread. A leased handle is indefinite by default; a positive
 `idle_timeout` opts only that handle into managed-worker idle expiration. GUI
 and unmanaged-idalib handles ignore the option. `subscribe_idb_events()` opens an optional,
 closeable SSE iterator whose revisions signal consumers to refresh cached IDB

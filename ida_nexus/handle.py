@@ -240,7 +240,7 @@ class DatabaseChangeSubscription:
 
 
 class DatabaseHandle:
-    """A shared Nexus instance plus one lifetime SSE client lease."""
+    """A shared Nexus instance with an optional lifetime SSE client lease."""
 
     def __init__(
         self,
@@ -251,7 +251,10 @@ class DatabaseHandle:
         idle_timeout: float | None = None,
         recovery: DatabaseRecovery = "none",
         on_disconnect: Callable[["DatabaseHandle", str], None] | None = None,
+        lease: bool = True,
     ) -> None:
+        if not isinstance(lease, bool):
+            raise TypeError("lease must be a boolean")
         if not math.isfinite(keepalive) or not 0 <= keepalive <= MAX_KEEPALIVE_SECONDS:
             raise ValueError(
                 f"keepalive must be between 0 and {MAX_KEEPALIVE_SECONDS:g} seconds"
@@ -263,6 +266,13 @@ class DatabaseHandle:
             or idle_timeout <= 0
         ):
             raise ValueError("idle_timeout must be a positive finite number or None")
+        if not lease:
+            if keepalive != 0:
+                raise ValueError("keepalive requires lease=True")
+            if idle_timeout is not None:
+                raise ValueError("idle_timeout requires lease=True")
+            if on_disconnect is not None:
+                raise ValueError("on_disconnect requires lease=True")
         if recovery not in ("none", "repaired", "restored"):
             raise ValueError("recovery must be 'none', 'repaired', or 'restored'")
         self.path = path
@@ -277,8 +287,11 @@ class DatabaseHandle:
             and instance.managed
             else None
         )
-        self._lease_id = uuid.uuid4().hex
-        self._event_origin_id = _event_origin_id(self._lease_id)
+        self._leased = lease
+        self._lease_id: str | None = uuid.uuid4().hex if lease else None
+        self._event_origin_id: str | None = (
+            _event_origin_id(self._lease_id) if self._lease_id is not None else None
+        )
         self._on_disconnect = on_disconnect
         self._lock = threading.Lock()
         self._request_lock = threading.Lock()
@@ -294,18 +307,19 @@ class DatabaseHandle:
         self._lease_socket: socket.socket | None = None
         self._lease_thread: threading.Thread | None = None
         self._idb_subscriptions: set[DatabaseChangeSubscription] = set()
-        (
-            self._lease_connection,
-            self._lease_response,
-            self._lease_socket,
-        ) = self._open_lease(instance)
-        thread = threading.Thread(
-            target=self._monitor_lease,
-            name=f"ida-nexus-lease-{instance.pid}",
-            daemon=True,
-        )
-        self._lease_thread = thread
-        thread.start()
+        if lease:
+            (
+                self._lease_connection,
+                self._lease_response,
+                self._lease_socket,
+            ) = self._open_lease(instance)
+            thread = threading.Thread(
+                target=self._monitor_lease,
+                name=f"ida-nexus-lease-{instance.pid}",
+                daemon=True,
+            )
+            self._lease_thread = thread
+            thread.start()
 
     @classmethod
     def attach(
@@ -317,9 +331,12 @@ class DatabaseHandle:
         idle_timeout: float | None = None,
         recovery: DatabaseRecovery = "none",
         on_disconnect: Callable[["DatabaseHandle", str], None] | None = None,
+        lease: bool = True,
     ) -> Self:
         """Attach directly to one discovered instance without re-resolving it."""
 
+        if not isinstance(lease, bool):
+            raise TypeError("lease must be a boolean")
         requested_path = path or instance.exe_path or instance.idb_path
         if not requested_path:
             raise ValueError("instance has no attachable database path")
@@ -330,6 +347,8 @@ class DatabaseHandle:
         }
         if idle_timeout is not None:
             constructor_options["idle_timeout"] = idle_timeout
+        if not lease:
+            constructor_options["lease"] = False
         return cls(requested_path, instance, **constructor_options)
 
     @classmethod
@@ -343,15 +362,18 @@ class DatabaseHandle:
         """Attach to a shared instance, spawning a configured worker if needed."""
 
         options = options or DatabaseOpenOptions()
-        file_state = probe_database_state(
-            path,
-            output_database=options.output_database,
-        )
+        if not options.lease and on_disconnect is not None:
+            raise ValueError("on_disconnect requires lease=True")
         recovery: DatabaseRecovery = "none"
-        if file_state["state"] == "crashed" and not options.new_database:
-            recovery = (
-                "restored" if file_state["packed_database_exists"] else "repaired"
+        if options.spawn and not options.new_database:
+            file_state = probe_database_state(
+                path,
+                output_database=options.output_database,
             )
+            if file_state["state"] == "crashed":
+                recovery = (
+                    "restored" if file_state["packed_database_exists"] else "repaired"
+                )
 
         def resolve() -> DatabaseInstance:
             return resolve_instance(
@@ -395,6 +417,9 @@ class DatabaseHandle:
         }
         if options.idle_timeout is not None:
             attach_options["idle_timeout"] = options.idle_timeout
+        if not options.lease:
+            attach_options["lease"] = False
+            return cls.attach(instance, **attach_options)
         try:
             return cls.attach(instance, **attach_options)
         except NexusConnectionError:
@@ -407,9 +432,14 @@ class DatabaseHandle:
 
     @property
     def instance(self) -> DatabaseInstance:
-        """The exact Nexus instance leased by this handle."""
+        """The exact Nexus instance targeted by this handle."""
         with self._lock:
             return self._instance
+
+    @property
+    def leased(self) -> bool:
+        """Whether this handle holds a persistent SSE client lease."""
+        return self._leased
 
     @property
     def connected(self) -> bool:
@@ -422,16 +452,23 @@ class DatabaseHandle:
     @property
     def event_origin_id(self) -> str:
         """Opaque identity attached to events produced through this handle."""
+        if self._event_origin_id is None:
+            raise ValueError("stateless database handle has no lease or event origin")
         return self._event_origin_id
 
     def owns_event(self, event: DatabaseChangeEvent) -> bool:
         """Return whether an IDB event was produced through this handle."""
-        return event.get("origin_id") == self._event_origin_id
+        return (
+            self._event_origin_id is not None
+            and event.get("origin_id") == self._event_origin_id
+        )
 
     def set_disconnect_callback(
         self,
         callback: Callable[["DatabaseHandle", str], None],
     ) -> None:
+        if not self._leased:
+            raise ValueError("disconnect callbacks require a leased database handle")
         self._on_disconnect = callback
         if self._disconnected.is_set():
             callback(self, self._disconnect_reason or "database connection closed")
@@ -632,7 +669,11 @@ class DatabaseHandle:
         unwrap_result: bool = True,
         operation_id: str | None = None,
     ) -> Any:
-        request_payload = {**payload, "lease_id": self._lease_id}
+        request_payload = (
+            {**payload, "lease_id": self._lease_id}
+            if self._lease_id is not None
+            else dict(payload)
+        )
         if operation_id is not None:
             request_payload["operation_id"] = operation_id
         body = json.dumps(request_payload).encode("utf-8") if method == "POST" else None
@@ -731,6 +772,9 @@ class DatabaseHandle:
         is opaque, untrusted display text propagated to IDB change events.
         """
 
+        if persist_globals and not self._leased:
+            raise ValueError("persist_globals requires a leased database handle")
+
         payload: dict[str, Any] = {
             "code": code,
             "persist_globals": persist_globals,
@@ -759,8 +803,13 @@ class DatabaseHandle:
         a settled barrier; workers may already be advancing analysis in the
         background after publication.
         """
+        endpoint = (
+            f"/poll_autoanalysis?lease_id={self._lease_id}"
+            if self._lease_id is not None
+            else "/poll_autoanalysis"
+        )
         result = self._request(
-            f"/poll_autoanalysis?lease_id={self._lease_id}",
+            endpoint,
             {},
             method="GET",
             timeout=5.0,
@@ -799,6 +848,8 @@ class DatabaseHandle:
 
     def cancel_operation(self, operation_id: str) -> bool:
         """Cancel one identified in-flight operation over a control connection."""
+        if self._lease_id is None:
+            return False
         with self._lock:
             if self._active_operation_id != operation_id:
                 return False
@@ -870,6 +921,8 @@ class DatabaseHandle:
 
     def shutdown_database(self, *, save: bool = True) -> ShutdownResult:
         """Shut down an exclusively leased managed worker, saving or discarding it."""
+        if not self._leased:
+            raise ValueError("shutdown_database requires a leased database handle")
         if not isinstance(save, bool):
             raise TypeError("save must be a boolean")
         result = self._request("/shutdown_database", {"save": save}, timeout=5.0)
@@ -881,23 +934,46 @@ class DatabaseHandle:
             raise NexusConnectionError("shutdown_database returned an invalid result")
         return result
 
+    def _take_reusable_rpc_connection(self) -> http.client.HTTPConnection | None:
+        """Claim an idle RPC connection for close-time release without blocking."""
+        if not self._request_lock.acquire(blocking=False):
+            return None
+        try:
+            now = time.monotonic()
+            with self._lock:
+                connection = self._rpc_connection
+                if (
+                    connection is None
+                    or connection.sock is None
+                    or self._rpc_last_used is None
+                    or now - self._rpc_last_used >= RPC_CONNECTION_MAX_IDLE_SECONDS
+                ):
+                    return None
+                self._rpc_connection = None
+                self._rpc_last_used = None
+                return connection
+        finally:
+            self._request_lock.release()
+
     def _release_remote_lease(self) -> bool:
         """Best-effort release; return whether it committed final IDB shutdown."""
 
+        if self._lease_id is None:
+            return False
         entry = self.instance
-        connection = http.client.HTTPConnection(HOST, entry.port, timeout=2.0)
-        try:
-            body = json.dumps({"lease_id": self._lease_id}).encode("utf-8")
-            connection.request(
-                "POST",
-                "/release_lease",
-                body=body,
-                headers={
-                    "Accept": "application/json",
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {entry._token}",
-                },
-            )
+        body = json.dumps({"lease_id": self._lease_id}).encode("utf-8")
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {entry._token}",
+            "Connection": "close",
+        }
+
+        def send(connection: http.client.HTTPConnection) -> bool:
+            connection.timeout = 2.0
+            if connection.sock is not None:
+                connection.sock.settimeout(2.0)
+            connection.request("POST", "/release_lease", body=body, headers=headers)
             response = connection.getresponse()
             try:
                 payload = json.loads(response.read())
@@ -907,6 +983,23 @@ class DatabaseHandle:
                 )
             finally:
                 response.close()
+
+        reused = self._take_reusable_rpc_connection()
+        if reused is not None:
+            try:
+                return send(reused)
+            except (TimeoutError, OSError, http.client.HTTPException):
+                # The idle keep-alive socket may have closed just before reuse.
+                # /release_lease is idempotent, so fall back once to a fresh socket.
+                pass
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return False
+            finally:
+                reused.close()
+
+        connection = http.client.HTTPConnection(HOST, entry.port, timeout=2.0)
+        try:
+            return send(connection)
         except (
             TimeoutError,
             OSError,
@@ -951,7 +1044,7 @@ class DatabaseHandle:
             self._idb_subscriptions.clear()
         for subscription in subscriptions:
             subscription._close(detach=False)
-        shutdown_pending = self._release_remote_lease()
+        shutdown_pending = self._release_remote_lease() if self._leased else False
         with self._lock:
             response = self._lease_response
             connection = self._lease_connection

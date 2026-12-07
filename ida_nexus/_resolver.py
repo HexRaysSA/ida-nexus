@@ -1,13 +1,16 @@
+from __future__ import annotations
+
 import math
 import os
-import subprocess
-import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
+
+if TYPE_CHECKING:
+    import subprocess
 
 from ._launch import (
     _STARTUP_GUARD_ENV,
@@ -198,6 +201,9 @@ def spawn_worker(
         else:
             hidden = False
         spawn_environment["env"] = environment
+
+    import subprocess
+    import tempfile
 
     popen_options: dict[str, Any] = dict(spawn_environment)
     if os.name == "nt":
