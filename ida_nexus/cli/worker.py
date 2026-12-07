@@ -18,6 +18,7 @@ from .._session import (
     validate_lease_grace,
     validate_record_suffix,
 )
+from ..paths import WORKER_ENV_VAR
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -95,6 +96,9 @@ def _log_database_state(event: str, path: Path, **details: Any) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Ensure the installed GUI plugin skips initialization in headless workers,
+    # even when invoked manually from a shell that inherited IDA_IS_INTERACTIVE.
+    os.environ[WORKER_ENV_VAR] = "1"
     # This must happen before probe() imports idapro and reads ida-config.json.
     # It is process-local; the MCP server and its parent retain the full path.
     _work_around_idapro_idausr_path_list()
