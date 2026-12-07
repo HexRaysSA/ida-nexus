@@ -16,6 +16,7 @@ from ._registry import (
     scan_instances,
 )
 from ._resolver import expected_idb_path
+from .database_state import unpacked_database_paths
 from .errors import AmbiguousDatabaseError
 from .models import DatabaseListing, DatabaseStatus, ListDatabasesResult
 
@@ -137,7 +138,7 @@ def find_database_owner(
     discovered = discover_databases(timeout)
 
     matches: list[DatabaseInstance] = []
-    if output_database is None and not source.lower().endswith(".i64"):
+    if output_database is None and not source.lower().endswith((".i64", ".idb")):
         source_key = idb_key(source)
         matches.extend(
             item.instance
@@ -148,10 +149,15 @@ def find_database_owner(
         )
     if not matches:
         expected_key = idb_key(expected)
+        expected_id0_key = idb_key(unpacked_database_paths(expected)[0])
         matches.extend(
             item.instance
             for item in discovered
             if item.instance.idb_key == expected_key
+            or (
+                item.instance.id0_path
+                and idb_key(item.instance.id0_path) == expected_id0_key
+            )
         )
 
     unique = {instance.record_id: instance for instance in matches}

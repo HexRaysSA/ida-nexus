@@ -559,4 +559,92 @@ def test_failed_extraction_cleanup_excludes_foreign_owner_until_last_unlink(
         resolver.resolve_instance(source, timeout=1, spawner=spawner)
 
     assert probe_database_state(source)["state"] == "packed"
+
+
+def test_probe_database_state_accepts_divergent_id0_path(tmp_path: Path) -> None:
+    old_idb = tmp_path / "x.exe.i64"
+    new_idb = tmp_path / "y.i64"
+    old_idb.write_bytes(b"old-packed")
+    new_idb.write_bytes(b"new-packed")
+    old_id0 = old_idb.with_suffix(".id0")
+    write_id0(old_id0, dirty=True)
+
+    # Without id0_path, y.i64 looks packed because y.id0 does not exist.
+    assert probe_database_state(new_idb)["state"] == "packed"
+
+    state = probe_database_state(new_idb, id0_path=old_id0)
+    assert state["state"] == "crashed"
+    assert state["dirty"] is True
+    assert state["packed_database_exists"] is True
+    assert state["idb_path"] == str(new_idb.resolve())
+    assert state["id0_path"] == str(old_id0.resolve())
+    assert state["unpacked_files"] == [str(old_id0.resolve())]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="tests Windows CreateFileW probing")
+def test_windows_probe_reads_readonly_id0_and_retries_brief_sharing_violation(
+    tmp_path: Path,
+) -> None:
+    import ctypes
+    import stat
+    import time
+    from ctypes import wintypes
+
+    source = tmp_path / "sample.bin"
+    source.write_bytes(b"input")
+    id0 = Path(expected_idb_path(source)).with_suffix(".id0")
+    write_id0(id0, dirty=True)
+
+    # Read-only .id0 should fall back to GENERIC_READ rather than returning unknown.
+    os.chmod(id0, stat.S_IREAD)
+    try:
+        state = probe_database_state(source)
+        assert state["state"] == "crashed"
+        assert state["dirty"] is True
+    finally:
+        os.chmod(id0, stat.S_IREAD | stat.S_IWRITE)
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+    invalid_handle = ctypes.c_void_p(-1).value
+
+    # Brief exclusive hold (shorter than retry window) resolves after retry.
+    handle = create_file(str(id0), 0xC0000000, 0, None, 3, 0, None)
+    assert handle != invalid_handle
+    released = threading.Event()
+
+    def release_soon() -> None:
+        time.sleep(0.01)
+        close_handle(handle)
+        released.set()
+
+    releaser = threading.Thread(target=release_soon, daemon=True)
+    releaser.start()
+    try:
+        assert probe_database_state(source)["state"] == "crashed"
+    finally:
+        releaser.join(timeout=2)
+        if not released.is_set():
+            close_handle(handle)
+
+    # Sustained exclusive hold (modeling live IDA SH_DENYRW) reports in_use.
+    held = create_file(str(id0), 0xC0000000, 0, None, 3, 0, None)
+    assert held != invalid_handle
+    try:
+        assert probe_database_state(source)["state"] == "in_use"
+    finally:
+        close_handle(held)
     assert not source.with_suffix(".id1").exists()
