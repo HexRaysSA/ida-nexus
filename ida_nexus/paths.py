@@ -1,7 +1,6 @@
 import json
 import os
 import sys
-import sysconfig
 from pathlib import Path
 
 
@@ -41,6 +40,8 @@ def _find_console_script(name: str) -> str:
     Raises ``FileNotFoundError`` listing every path that was tried if *name*
     cannot be found.
     """
+    import sysconfig
+
     dirs: list[str] = []
     scripts_dir = sysconfig.get_path("scripts")
     if scripts_dir:

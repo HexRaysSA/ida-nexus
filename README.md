@@ -319,6 +319,8 @@ supported Python names are exported directly from `ida_nexus`; underscore
 modules and non-exported implementation modules are private.
 See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for more details.
 
-For development, `uv run pytest` includes real idalib lifecycle tests and
-requires configured IDA. See [testing and coverage](docs/TESTING.md) for commands,
-the coverage breakdown, and remaining limits.
+For development, always run the full `uv run pytest` suite (which includes real
+`idalib_e2e` and `gui_e2e` lifecycle tests and requires a local IDA
+installation). See [testing and coverage](docs/TESTING.md) for commands, the
+coverage breakdown, and remaining limits, and [CONTRIBUTING.md](.github/CONTRIBUTING.md)
+for release and benchmarking workflows.

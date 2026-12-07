@@ -1,55 +1,37 @@
+from __future__ import annotations
+
 import argparse
-import codeop
 import json
 import os
 import sys
+from typing import TYPE_CHECKING
 
-from ida_nexus import DatabaseHandle, NexusError, RemoteError, RemoteExecutor
+from ida_nexus import DatabaseHandle, NexusError, RemoteError
 
-try:
-    import readline  # noqa: F401  -- enables line editing in input()
-except ImportError:
-    pass
+if TYPE_CHECKING:
+    from ida_nexus import PythonExecutionResult, RemoteExecutor
 
 
-def exec(
-    handle: RemoteExecutor,
-    code: str,
-    filename: str,
-    json_mode: bool,
-    *,
-    operation_label: str,
-    flush_database: bool = False,
-) -> bool:
-    try:
-        result = handle.execute_python(
-            code,
-            operation_label=operation_label,
-            persist_globals=True,
-            filename=filename,
-            flush_database=flush_database,
-        )
-    except RemoteError as e:
-        if stdout := e.details.get("stdout"):
-            sys.stdout.write(stdout)
-            sys.stdout.flush()
+def _emit_remote_error(error: RemoteError) -> bool:
+    if stdout := error.details.get("stdout"):
+        sys.stdout.write(stdout)
+        sys.stdout.flush()
 
-        if stderr := e.details.get("stderr"):
-            sys.stderr.write(stderr)
-            sys.stderr.flush()
+    if stderr := error.details.get("stderr"):
+        sys.stderr.write(stderr)
+        sys.stderr.flush()
 
-        if "exit_code" in e.details:
-            raise SystemExit(e.details["exit_code"])
+    if "exit_code" in error.details:
+        raise SystemExit(error.details["exit_code"])
 
-        if traceback := e.details.get("traceback"):
-            print(traceback, file=sys.stderr)
-        else:
-            print(f"{type(e).__name__}: {e}", file=sys.stderr, flush=True)
-        return False
-    except NexusError as e:
-        print(f"{type(e).__name__}: {e}", file=sys.stderr, flush=True)
-        return False
+    if traceback := error.details.get("traceback"):
+        print(traceback, file=sys.stderr)
+    else:
+        print(f"{type(error).__name__}: {error}", file=sys.stderr, flush=True)
+    return False
 
+
+def _emit_result(result: PythonExecutionResult, json_mode: bool) -> bool:
     if stdout := result["stdout"]:
         stream = sys.stderr if json_mode else sys.stdout
         stream.write(stdout)
@@ -67,7 +49,41 @@ def exec(
     return True
 
 
+def exec(
+    handle: RemoteExecutor,
+    code: str,
+    filename: str,
+    json_mode: bool,
+    *,
+    operation_label: str,
+    flush_database: bool = False,
+    persist_globals: bool = True,
+) -> bool:
+    try:
+        result = handle.execute_python(
+            code,
+            operation_label=operation_label,
+            persist_globals=persist_globals,
+            filename=filename,
+            flush_database=flush_database,
+        )
+    except RemoteError as e:
+        return _emit_remote_error(e)
+    except NexusError as e:
+        print(f"{type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        return False
+
+    return _emit_result(result, json_mode)
+
+
 def repl(handle: RemoteExecutor, *, flush_database: bool = False) -> None:
+    import codeop
+
+    try:
+        import readline  # noqa: F401  -- enables line editing in input()
+    except ImportError:
+        pass
+
     compiler, buf = codeop.CommandCompiler(), []
     interactive = sys.stdin.isatty()
     operation_label = "REPL: interactive" if interactive else "REPL: stdin"
@@ -156,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
             args.json,
             operation_label=operation_label,
             flush_database=args.flush_database,
+            persist_globals=False,
         ):
             return 1
     return 0

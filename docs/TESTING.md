@@ -1,14 +1,15 @@
 # Database lifecycle testing
 
 Development environments are expected to have IDA installed and idalib
-configured. Run the complete suite with:
+configured. Always run the complete suite—including all E2E tests—with:
 
 ```sh
 uv run pytest
 ```
 
-Real-worker tests run by default. Select them, or exclude them on a machine
-without IDA, with:
+Real-worker tests run by default; do not deselect `idalib_e2e` or `gui_e2e`
+unless running on a machine without IDA or a display. Select them, or exclude
+them on a machine without IDA, with:
 
 ```sh
 uv run pytest -m idalib_e2e -v

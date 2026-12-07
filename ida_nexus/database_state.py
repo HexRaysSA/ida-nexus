@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import errno
 import os
 import shutil
@@ -70,6 +69,7 @@ def _network_filesystem(path: Path) -> bool | None:
         root = path.anchor
         if not root:
             return None
+        import ctypes
         from ctypes import wintypes
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -82,6 +82,7 @@ def _network_filesystem(path: Path) -> bool | None:
         return drive_type == 4
 
     if sys.platform == "darwin":
+        import ctypes
 
         class Fsid(ctypes.Structure):
             _fields_ = [("value", ctypes.c_int32 * 2)]
@@ -191,6 +192,7 @@ def _locked_windows_header(
 ) -> Iterator[tuple[bool | None, bytes | None, str | None]]:
     if os.name != "nt":
         raise RuntimeError("Windows database header reader requires Windows")
+    import ctypes
     from ctypes import wintypes
 
     generic_read = 0x80000000

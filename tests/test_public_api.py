@@ -1,6 +1,10 @@
 import importlib.util
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
+
+import pytest
 
 import ida_nexus
 
@@ -8,8 +12,67 @@ import ida_nexus
 def test_public_api_is_explicit_and_importable() -> None:
     assert ida_nexus.__all__ == sorted(ida_nexus.__all__)
     assert len(ida_nexus.__all__) == len(set(ida_nexus.__all__))
+    assert set(ida_nexus.__all__).issubset(dir(ida_nexus))
     for name in ida_nexus.__all__:
         assert getattr(ida_nexus, name) is not None
+    with pytest.raises(AttributeError):
+        _ = ida_nexus._definitely_missing_export  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "import ida_nexus",
+        "from ida_nexus import DatabaseHandle, DatabaseOpenOptions, NexusError, RemoteError",
+        "import ida_nexus.cli.python",
+    ],
+)
+def test_lazy_package_exports_skip_optional_submodules(statement: str) -> None:
+    code = (
+        f"{statement}\n"
+        "import sys\n"
+        "forbidden = (\n"
+        "    'ida_nexus._remote',\n"
+        "    'ida_nexus.reference',\n"
+        "    'ida_nexus.manager',\n"
+        "    'importlib.metadata',\n"
+        "    'urllib.request',\n"
+        ")\n"
+        "loaded = [name for name in forbidden if name in sys.modules]\n"
+        "assert not loaded, f'unexpected eager imports: {loaded}'\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        (
+            "from ida_nexus import get_ida_domain_version, reference\n"
+            "assert callable(get_ida_domain_version)\n"
+            "assert callable(reference)\n"
+        ),
+        (
+            "from ida_nexus import *\n"
+            "assert callable(get_ida_domain_version)\n"
+            "assert callable(reference)\n"
+        ),
+    ],
+)
+def test_sibling_exports_preserve_reference_callable(code: str) -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_wheel_includes_every_console_script_module() -> None:
