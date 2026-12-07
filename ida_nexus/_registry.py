@@ -187,6 +187,7 @@ class InstanceIdentity:
     exe_path: str
     backend: BackendName
     managed: bool = False
+    id0_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -210,6 +211,7 @@ class DatabaseInstance:
     exe_path: str
     managed: bool
     started_at: float
+    id0_path: str = ""
 
     def health_identity(self) -> dict[str, Any]:
         payload = self._registry_payload()
@@ -221,6 +223,8 @@ class DatabaseInstance:
         """Return the private on-disk/wire representation."""
         payload = asdict(self)
         payload["token"] = payload.pop("_token")
+        if not payload["id0_path"]:
+            payload.pop("id0_path")
         return payload
 
 
@@ -261,30 +265,7 @@ class InstanceRegistration:
         self.entry: DatabaseInstance | None = None
         self.registry_path: Path | None = None
 
-    def publish(self, port: int) -> DatabaseInstance:
-        """Atomically publish the instance record with private permissions."""
-
-        if self.entry is not None:
-            return self.entry
-        if not self.identity.idb_path:
-            raise ValueError("an instance cannot register without an IDB path")
-        idb_path = canonical_path(self.identity.idb_path)
-        exe_path = (
-            canonical_path(self.identity.exe_path) if self.identity.exe_path else ""
-        )
-        entry = DatabaseInstance(
-            record_id=self.record_id,
-            backend=self.identity.backend,
-            pid=os.getpid(),
-            port=port,
-            _token=self.token,
-            version=PROTOCOL_VERSION,
-            idb_path=idb_path,
-            idb_key=idb_key(idb_path),
-            exe_path=exe_path,
-            managed=self.identity.managed,
-            started_at=time.time(),
-        )
+    def _write_entry(self, entry: DatabaseInstance) -> Path:
         import tempfile
 
         target = self.directory / f"{self.record_id}.json"
@@ -312,9 +293,82 @@ class InstanceRegistration:
                 os.close(fd)
             temporary.unlink(missing_ok=True)
             raise
+        return target
+
+    def publish(self, port: int) -> DatabaseInstance:
+        """Atomically publish the instance record with private permissions."""
+
+        if self.entry is not None:
+            return self.entry
+        if not self.identity.idb_path:
+            raise ValueError("an instance cannot register without an IDB path")
+        idb_path = canonical_path(self.identity.idb_path)
+        exe_path = (
+            canonical_path(self.identity.exe_path) if self.identity.exe_path else ""
+        )
+        id0_path = (
+            canonical_path(self.identity.id0_path) if self.identity.id0_path else ""
+        )
+        entry = DatabaseInstance(
+            record_id=self.record_id,
+            backend=self.identity.backend,
+            pid=os.getpid(),
+            port=port,
+            _token=self.token,
+            version=PROTOCOL_VERSION,
+            idb_path=idb_path,
+            idb_key=idb_key(idb_path),
+            exe_path=exe_path,
+            managed=self.identity.managed,
+            started_at=time.time(),
+            id0_path=id0_path,
+        )
+        target = self._write_entry(entry)
         self.entry = entry
         self.registry_path = target
         return entry
+
+    def update(self, identity: InstanceIdentity) -> DatabaseInstance:
+        """Atomically refresh mutable database paths (for example after Save As)."""
+
+        if self.entry is None:
+            raise RuntimeError("an instance must be published before it can be updated")
+        if not identity.idb_path:
+            raise ValueError("an instance cannot register without an IDB path")
+        idb_path = canonical_path(identity.idb_path)
+        exe_path = canonical_path(identity.exe_path) if identity.exe_path else ""
+        id0_path = canonical_path(identity.id0_path) if identity.id0_path else ""
+        if (
+            self.entry.idb_path == idb_path
+            and self.entry.exe_path == exe_path
+            and self.entry.id0_path == id0_path
+        ):
+            return self.entry
+        updated = DatabaseInstance(
+            record_id=self.entry.record_id,
+            backend=self.entry.backend,
+            pid=self.entry.pid,
+            port=self.entry.port,
+            _token=self.entry._token,
+            version=self.entry.version,
+            idb_path=idb_path,
+            idb_key=idb_key(idb_path),
+            exe_path=exe_path,
+            managed=self.entry.managed,
+            started_at=self.entry.started_at,
+            id0_path=id0_path,
+        )
+        target = self._write_entry(updated)
+        self.identity = InstanceIdentity(
+            idb_path=idb_path,
+            exe_path=exe_path,
+            backend=self.entry.backend,
+            managed=self.entry.managed,
+            id0_path=id0_path,
+        )
+        self.entry = updated
+        self.registry_path = target
+        return updated
 
     def withdraw(self) -> None:
         path = self.registry_path
@@ -405,10 +459,13 @@ def load_registry_entry(path: str | os.PathLike[str]) -> DatabaseInstance:
         or not math.isfinite(payload["started_at"])
     ):
         raise TypeError("registry entry has an invalid start time")
+    id0_path = payload.get("id0_path", "")
+    if not isinstance(id0_path, str):
+        raise TypeError("registry entry has an invalid id0_path")
     # Unknown fields are ignored so records can gain optional metadata without
     # older clients classifying a live owner as absent and spawning over it.
     values = {name: payload[name] for name in required if name != "token"}
-    return DatabaseInstance(_token=payload["token"], **values)
+    return DatabaseInstance(_token=payload["token"], id0_path=id0_path, **values)
 
 
 def _is_timeout(error: BaseException) -> bool:
@@ -581,6 +638,8 @@ def read_records(
 def find_gui_owner(
     idb_path: str | os.PathLike[str],
     registry_dir: str | os.PathLike[str] | None = None,
+    *,
+    id0_path: str | os.PathLike[str] | None = None,
 ) -> DatabaseInstance | None:
     """Return a live registered GUI record that owns ``idb_path``, or None.
 
@@ -598,8 +657,17 @@ def find_gui_owner(
         REGISTRY_DIR if registry_dir is None else registry_dir
     )
     key = idb_key(idb_path)
+    expected_id0_key = idb_key(id0_path) if id0_path else None
     for entry in read_records(directory):
-        if entry.backend != "gui" or entry.idb_key != key:
+        if entry.backend != "gui":
+            continue
+        matches_idb = entry.idb_key == key
+        matches_id0 = bool(
+            expected_id0_key
+            and entry.id0_path
+            and idb_key(entry.id0_path) == expected_id0_key
+        )
+        if not matches_idb and not matches_id0:
             continue
         lock = FileLock(directory / f"{entry.record_id}.lock")
         try:

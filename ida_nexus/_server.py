@@ -6,7 +6,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BufferedIOBase
 from pathlib import Path
 from typing import Any, Protocol
@@ -28,6 +28,7 @@ class _Lease:
     keepalive: float
     idle_timeout: float | None
     stop: threading.Event
+    notify: threading.Event = field(default_factory=threading.Event)
     active_requests: int = 0
     idle_deadline: float | None = None
     expiring: bool = False
@@ -107,6 +108,7 @@ class NexusHTTPServer:
         self._analysis_thread: threading.Thread | None = None
         self._registration: InstanceRegistration | None = None
         self._entry: DatabaseInstance | None = None
+        self._identity_version = 0
         self._draining = False
         self._shutdown_requested = False
         self._save_on_shutdown = True
@@ -279,6 +281,45 @@ class NexusHTTPServer:
         except Exception:
             logger.exception("Nexus startup autoanalysis failed")
 
+    def update_identity(
+        self,
+        *,
+        idb_path: str,
+        exe_path: str | None = None,
+        id0_path: str | None = None,
+    ) -> DatabaseInstance | None:
+        """Refresh the published database paths (for example after Save As)."""
+
+        if not idb_path:
+            return self._entry
+        with self._lock:
+            registration = self._registration
+            if registration is None or registration.entry is None:
+                return None
+            new_identity = InstanceIdentity(
+                idb_path=idb_path,
+                exe_path=(
+                    registration.identity.exe_path if exe_path is None else exe_path
+                ),
+                backend=registration.identity.backend,
+                managed=registration.identity.managed,
+                id0_path=(
+                    registration.identity.id0_path if id0_path is None else id0_path
+                ),
+            )
+            previous = registration.entry
+            updated = registration.update(new_identity)
+            if updated is previous:
+                return updated
+            self.identity = registration.identity
+            with self._activity:
+                self._entry = updated
+                self._identity_version += 1
+                for lease in self._leases.values():
+                    lease.notify.set()
+                self._activity.notify_all()
+            return updated
+
     def release_registration(self) -> None:
         """Withdraw ownership after the owning IDB has detached or closed."""
 
@@ -297,6 +338,7 @@ class NexusHTTPServer:
             self._draining = True
             for lease in self._leases.values():
                 lease.stop.set()
+                lease.notify.set()
             self._activity.notify_all()
         with self._lock:
             httpd = self._httpd
@@ -345,6 +387,7 @@ class NexusHTTPServer:
                             lease.expiring = True
                             lease.stop_reason = "idle_timeout"
                             lease.stop.set()
+                            lease.notify.set()
                             continue
                         if next_wakeup is None or deadline < next_wakeup:
                             next_wakeup = deadline
@@ -422,6 +465,7 @@ class NexusHTTPServer:
                 )
                 return False, shutdown_pending
             lease.stop.set()
+            lease.notify.set()
             self._active_leases = len(self._leases)
             # Treat cancellation and session cleanup like an active request so
             # managed shutdown cannot close the IDB before cleanup completes.
@@ -694,19 +738,37 @@ class NexusHTTPServer:
                 )
             )
         try:
-            payload = json.dumps(self._health_payload(), separators=(",", ":"))
+            with self._activity:
+                initial_version = self._identity_version
+                health = self._health_payload()
+            payload = json.dumps(health, separators=(",", ":"))
         except Exception:
             self._lease_closed(lease_id)
             raise
 
         def stream(file: BufferedIOBase) -> None:
+            sent_version = initial_version
             file.write(f"event: health\ndata: {payload}\n\n".encode())
             file.flush()
-            while not lease.stop.wait(self.heartbeat_interval):
-                if self._stream_stop.is_set():
-                    return
-                file.write(b": keepalive\n\n")
-                file.flush()
+            while not lease.stop.is_set():
+                lease.notify.wait(self.heartbeat_interval)
+                lease.notify.clear()
+                if lease.stop.is_set() or self._stream_stop.is_set():
+                    break
+                with self._activity:
+                    current_version = self._identity_version
+                    entry = self._entry
+                if current_version != sent_version and entry is not None:
+                    updated = json.dumps(
+                        {"status": "ok", **entry.health_identity()},
+                        separators=(",", ":"),
+                    )
+                    file.write(f"event: health\ndata: {updated}\n\n".encode())
+                    file.flush()
+                    sent_version = current_version
+                else:
+                    file.write(b": keepalive\n\n")
+                    file.flush()
             if lease.stop_reason == "idle_timeout" and lease.idle_timeout is not None:
                 expiration = json.dumps(
                     {

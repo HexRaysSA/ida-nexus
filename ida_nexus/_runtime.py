@@ -459,6 +459,7 @@ class IDARuntime:
         idb_change_state: IdbChangeState,
         default_timeout: float = DEFAULT_TIMEOUT_SECONDS,
         unattributed_operation_label: str | None = None,
+        on_after_operation: Callable[[], None] | None = None,
     ) -> None:
         # Library warnings would otherwise be captured as stderr and returned
         # to the agent alongside execution output.
@@ -484,6 +485,7 @@ class IDARuntime:
         self.idb_change_state = idb_change_state
         self.default_timeout = default_timeout
         self.unattributed_operation_label = unattributed_operation_label
+        self._on_after_operation = on_after_operation
 
         self._operation_lock = threading.Lock()
         self._active_lock = threading.Lock()
@@ -702,6 +704,9 @@ class IDARuntime:
                         idc.batch(old_batch)
                     if old_ida_state is not None:
                         ida_auto.set_ida_state(old_ida_state)
+                    if self._on_after_operation is not None and kind != "analysis":
+                        with suppress(Exception):
+                            self._on_after_operation()
                 return 1
 
             try:

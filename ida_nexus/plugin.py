@@ -30,11 +30,16 @@ class _ReadyToRunHook(ida_kernwin.UI_Hooks):
         except Exception as exc:  # noqa: BLE001 -- IDA startup may raise SWIG errors
             self.component.log(f"failed to start: {exc}")
 
+    def saved(self, path: str) -> None:
+        del path
+        self.component.sync_database_paths()
+
     def postprocess_action(self) -> None:
         # IDA has restored the runtime analyzer from the persistent IDB setting
         # by this point. Reconcile explicit disable actions and queue-draining
         # scripts that did not emit auto_empty_finally.
         self.component.reconcile_autoanalysis()
+        self.component.sync_database_paths()
 
 
 class _NexusPluginComponent:
@@ -82,6 +87,13 @@ class _NexusPluginComponent:
         if self.session is not None:
             self.session.reconcile_autoanalysis(disabled_is_complete=True)
 
+    def sync_database_paths(self) -> None:
+        if self.session is not None:
+            try:
+                self.session.sync_database_paths()
+            except Exception as exc:  # noqa: BLE001 -- best-effort UI hook refresh
+                self.log(f"failed to refresh database registration: {exc}")
+
     def start_server(self) -> None:
         session = self.session
         if session is None:
@@ -90,12 +102,12 @@ class _NexusPluginComponent:
             return
         self.reconcile_autoanalysis()
 
-        idb_path, _exe_path = current_database_paths()
+        idb_path, _exe_path, id0_path = current_database_paths()
 
         # Back off if an older or otherwise independent provider already
         # registered this GUI database. New providers importing this module are
         # coordinated by the module-level component before reaching this check.
-        if idb_path and find_gui_owner(idb_path) is not None:
+        if idb_path and find_gui_owner(idb_path, id0_path=id0_path) is not None:
             self._external_registration = True
             self.log("Database already registered, skipping...")
             return

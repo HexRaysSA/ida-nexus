@@ -39,6 +39,7 @@ from .database_state import (
     _discard_failed_launch_extraction,
     expected_idb_path,
     probe_database_state,
+    unpacked_database_paths,
 )
 from .errors import (
     AmbiguousDatabaseError,
@@ -94,7 +95,7 @@ def _resolve_existing(
     # Match on the case-insensitive identity key, never the real (case-preserving)
     # path string: a GUI instance registered as Foo.exe.i64 must still match a
     # lookup spelled foo.exe.i64 on case-insensitive volumes.
-    if not source.lower().endswith(".i64"):
+    if not source.lower().endswith((".i64", ".idb")):
         source_key = idb_key(source)
         gui = _single(
             [
@@ -120,6 +121,27 @@ def _resolve_existing(
         f"IDB {expected_idb}",
     )
     if owner is None:
+        expected_id0_key = idb_key(unpacked_database_paths(expected_idb)[0])
+        id0_holder = _single(
+            [
+                item
+                for item in instances
+                if item.instance.id0_path
+                and idb_key(item.instance.id0_path) == expected_id0_key
+            ],
+            f"unpacked database for {expected_idb}",
+        )
+        if id0_holder is not None:
+            # After File > Save As in IDA, the session saves to a new .i64 while
+            # keeping the old .id0 locked. Do not attach (requests would hit the
+            # renamed database) and do not spawn (IDA cannot open a locked .id0).
+            raise DatabaseBusyError(
+                f"cannot open {expected_idb} while instance "
+                f"{id0_holder.instance.record_id} "
+                f"(saving to {id0_holder.instance.idb_path}) still holds "
+                f"{id0_holder.instance.id0_path}; close that session or open "
+                f"{id0_holder.instance.idb_path} instead"
+            )
         return None
     if owner.state is InstanceState.READY:
         return owner.instance

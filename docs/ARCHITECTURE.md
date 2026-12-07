@@ -312,6 +312,7 @@ A published `instances/<record-id>.json` record has these fields:
 | `token` | Bearer secret used by every per-database HTTP request. |
 | `version` | Exact Nexus protocol version. |
 | `idb_path`, `exe_path` | Case-preserving canonical paths; the executable path may be empty. |
+| `id0_path` | Optional case-preserving canonical path of the active unpacked `.id0` file (`PATH_TYPE_ID0`). After `File > Save As`, `idb_path` updates to the new `.i64` while `id0_path` continues tracking the open `.id0` until IDA closes. |
 | `idb_key` | The 16-hex-digit identity described in **Database identity**. |
 | `managed` | Whether zero leases trigger worker shutdown. |
 | `started_at` | Unix start timestamp. |
@@ -322,8 +323,11 @@ contract. Readers require all fields above and ignore unknown additive fields.
 
 `GET /health` must return `status: "ok"` plus the record's `record_id`,
 `backend`, `pid`, `version`, `idb_path`, `idb_key`, `exe_path`, `managed`,
-and `started_at`. The port and token are not echoed. A client
-compares every known field but ignores unknown additive health fields.
+`started_at`, and (when present) `id0_path`. The port and token are not echoed. A client
+compares every known field but ignores unknown additive health fields. When a
+session's database path changes (for example after GUI `File > Save As`), the
+server atomically rewrites its registry record and emits an updated `health`
+event on active SSE leases.
 
 ### Wire and lifecycle contract
 

@@ -11,9 +11,9 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
-from ._registry import canonical_path
+from ._registry import canonical_path, idb_key
 
 _B_TREE_DIRTY_OFFSET = 18
 _B_TREE_SIGNATURE_OFFSET = 19
@@ -21,6 +21,7 @@ _B_TREE_SIGNATURE = b"B-tree v2"
 _B_TREE_HEADER_SIZE = _B_TREE_SIGNATURE_OFFSET + len(_B_TREE_SIGNATURE)
 _UNPACKED_SUFFIXES = (".id0", ".id1", ".id2", ".nam", ".til")
 _POSIX_PROBE_LOCK = threading.Lock()
+_WINDOWS_SHARING_RETRY_DELAYS = (0.02, 0.02)
 
 DatabaseFileStateName = Literal[
     "missing",
@@ -199,6 +200,8 @@ def _locked_windows_header(
     generic_write = 0x40000000
     share_all = 0x00000001 | 0x00000002 | 0x00000004
     open_existing = 3
+    file_not_found = 2
+    access_denied = 5
     sharing_violation = 32
     invalid_handle = ctypes.c_void_p(-1).value
 
@@ -216,22 +219,44 @@ def _locked_windows_header(
         wintypes.HANDLE,
     )
     create_file.restype = wintypes.HANDLE
-    handle = create_file(
-        str(path),
-        generic_read | generic_write,
-        share_all,
-        None,
-        open_existing,
-        0,
-        None,
-    )
-    if handle == invalid_handle:
-        error_code = get_last_error()
-        if error_code == sharing_violation:
-            yield True, None, None
-        else:
-            yield None, None, f"CreateFileW failed with Windows error {error_code}"
-        return
+
+    def open_handle(access: int) -> Any:
+        return create_file(
+            str(path),
+            access,
+            share_all,
+            None,
+            open_existing,
+            0,
+            None,
+        )
+
+    handle = invalid_handle
+    retry_delays = (*_WINDOWS_SHARING_RETRY_DELAYS, None)
+    for attempt, delay in enumerate(retry_delays):
+        handle = open_handle(generic_read | generic_write)
+        if handle == invalid_handle:
+            error_code = get_last_error()
+            if error_code == access_denied:
+                # Read-only .id0 files reject GENERIC_WRITE with ERROR_ACCESS_DENIED;
+                # a read-only open still gets ERROR_SHARING_VIOLATION if IDA owns it.
+                handle = open_handle(generic_read)
+                if handle == invalid_handle:
+                    error_code = get_last_error()
+            if handle == invalid_handle:
+                if error_code == sharing_violation:
+                    if delay is not None:
+                        time.sleep(delay)
+                        continue
+                    yield True, None, None
+                    return
+                if error_code == file_not_found and attempt > 0:
+                    # The owner that held the sharing lock finished closing .id0.
+                    yield True, None, None
+                    return
+                yield None, None, f"CreateFileW failed with Windows error {error_code}"
+                return
+        break
 
     try:
         buffer = ctypes.create_string_buffer(_B_TREE_HEADER_SIZE)
@@ -305,6 +330,7 @@ def _locked_database_state(
     path: str | os.PathLike[str],
     *,
     output_database: str | os.PathLike[str] | None = None,
+    id0_path: str | os.PathLike[str] | None = None,
 ) -> Iterator[DatabaseFileState]:
     """Inspect the state, retaining native-file exclusion until the caller exits."""
 
@@ -314,22 +340,22 @@ def _locked_database_state(
         if output_database is not None
         else expected_idb_path(requested)
     )
-    unpacked = unpacked_database_paths(idb_path)
+    unpacked = unpacked_database_paths(id0_path if id0_path is not None else idb_path)
     existing = [str(component) for component in unpacked if component.exists()]
-    id0_path = unpacked[0]
+    resolved_id0_path = unpacked[0]
     packed_exists = Path(idb_path).is_file()
 
     common: DatabaseFileState = {
         "state": "unknown",
         "requested_path": requested,
         "idb_path": idb_path,
-        "id0_path": str(id0_path),
+        "id0_path": str(resolved_id0_path),
         "packed_database_exists": packed_exists,
         "unpacked_files": existing,
         "dirty": None,
         "error": None,
     }
-    if not id0_path.exists():
+    if not resolved_id0_path.exists():
         if existing:
             common["error"] = "unpacked database components exist without .id0"
         else:
@@ -337,14 +363,14 @@ def _locked_database_state(
         yield common
         return
 
-    if _network_filesystem(id0_path) is True:
+    if _network_filesystem(resolved_id0_path) is True:
         common["error"] = (
             "database is on a network filesystem where file locks are not reliable"
         )
         yield common
         return
 
-    with _locked_unpacked_header(id0_path) as (locked, header, error):
+    with _locked_unpacked_header(resolved_id0_path) as (locked, header, error):
         if locked is True:
             common["state"] = "in_use"
         elif locked is None or header is None:
@@ -369,6 +395,7 @@ def probe_database_state(
     path: str | os.PathLike[str],
     *,
     output_database: str | os.PathLike[str] | None = None,
+    id0_path: str | os.PathLike[str] | None = None,
 ) -> DatabaseFileState:
     """Classify an IDB as packed, live, crashed, clean-unpacked, or unknown.
 
@@ -377,9 +404,22 @@ def probe_database_state(
     distinguishes crash leftovers from a deliberately unpacked clean database.
     Advisory locks may be unreliable on network filesystems; callers must treat
     an unlocked result on such storage as untrusted.
+
+    When ``id0_path`` is supplied (for example from a live session after Save As
+    where IDA kept its unpacked files under the pre-Save-As stem), unpacked
+    components are probed at that path while ``idb_path`` remains the target
+    packed database path.
     """
-    with _locked_database_state(path, output_database=output_database) as state:
+    with _locked_database_state(
+        path, output_database=output_database, id0_path=id0_path
+    ) as state:
         return state
+
+
+def _has_divergent_id0_path(state: DatabaseFileState) -> bool:
+    """Return whether ``state['id0_path']`` differs from the stem of ``idb_path``."""
+    expected_id0 = unpacked_database_paths(state["idb_path"])[0]
+    return idb_key(state["id0_path"]) != idb_key(expected_id0)
 
 
 def _discard_failed_launch_extraction(source: str, expected_idb: str) -> str:

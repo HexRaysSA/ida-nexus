@@ -309,3 +309,115 @@ def test_cli_python_one_shot_cancels_remote_operation_on_interrupt(
         cli_python.main([str(path), "-c", "while True: pass"])
     assert backend.cancelled.wait(2)
     assert server._active_leases == 0
+
+
+def test_save_as_identity_update_routes_new_idb_blocks_old_idb_and_updates_handle(
+    tmp_path,
+):
+    from test_database_state import write_id0
+    from test_instance_management import StaticBackend
+
+    from ida_nexus import (
+        DatabaseBusyError,
+        DatabaseCrashedError,
+        DatabaseManager,
+        discover_databases,
+        find_database_owner,
+    )
+    from ida_nexus._registry import REGISTRY_DIR, InstanceIdentity, canonical_path
+    from ida_nexus._resolver import resolve_instance
+    from ida_nexus._runtime import AnalysisState
+    from ida_nexus._server import NexusHTTPServer
+
+    exe_path = tmp_path / "x.exe"
+    old_idb = tmp_path / "x.exe.i64"
+    old_id0 = tmp_path / "x.exe.id0"
+    new_idb = tmp_path / "y.i64"
+    exe_path.write_bytes(b"binary")
+    old_idb.write_bytes(b"old-idb")
+
+    server = NexusHTTPServer(
+        StaticBackend(),
+        InstanceIdentity(
+            str(old_idb),
+            str(exe_path),
+            "gui",
+            managed=False,
+            id0_path=str(old_id0),
+        ),
+        AnalysisState(),
+        REGISTRY_DIR,
+        heartbeat_interval=5.0,
+    )
+    server.start()
+    manager = DatabaseManager()
+    try:
+        opened = manager.open_database(str(old_idb), set_current=True)
+        session = manager._instances[opened["instance_id"]]
+        handle = session.handle
+
+        # Simulate File > Save As y.i64: PATH_TYPE_IDB updates while PATH_TYPE_ID0 stays x.exe.id0.
+        new_idb.write_bytes(b"new-idb")
+        updated = server.update_identity(
+            idb_path=str(new_idb),
+            id0_path=str(old_id0),
+        )
+        assert updated is not None
+        assert updated.idb_path == canonical_path(new_idb)
+        assert updated.id0_path == canonical_path(old_id0)
+
+        # Wait briefly for the live SSE health event to update the already-attached handle.
+        deadline = time.monotonic() + 2.0
+        while (
+            handle.instance.idb_path != canonical_path(new_idb)
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        assert handle.instance.idb_path == canonical_path(new_idb)
+        assert handle.instance.id0_path == canonical_path(old_id0)
+
+        # Opening y.i64 attaches to the existing GUI instead of spawning a duplicate worker.
+        resolved_new = resolve_instance(str(new_idb), spawn=False)
+        assert resolved_new.record_id == server.entry.record_id
+
+        # Opening the old x.exe.i64 refuses to silently route into y.i64 or spawn over x.exe.id0.
+        with pytest.raises(DatabaseBusyError) as busy:
+            resolve_instance(str(old_idb), spawn=False)
+        assert canonical_path(new_idb) in str(busy.value)
+        assert canonical_path(old_id0) in str(busy.value)
+
+        # Manager also must not silently reuse the renamed session when asked for old x.exe.i64.
+        with pytest.raises(DatabaseBusyError):
+            manager.open_database(str(old_idb), set_current=False)
+
+        # Discovery reports the live owner for both paths and publishes the updated y.i64 path.
+        assert find_database_owner(str(new_idb)) == updated
+        assert find_database_owner(str(old_idb)) == updated
+        discovered = discover_databases()
+        assert [item.instance.idb_path for item in discovered] == [
+            canonical_path(new_idb)
+        ]
+
+        # Simulate a GUI crash leaving dirty x.exe.id0 (no y.id0 exists).
+        write_id0(old_id0, dirty=True)
+        server.stop()
+        server.release_registration()
+
+        deadline = time.monotonic() + 2.0
+        while handle.connected and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not handle.connected
+        assert handle.disconnect_reason is not None
+        assert canonical_path(old_id0) in handle.disconnect_reason
+        assert canonical_path(new_idb) in handle.disconnect_reason
+
+        with pytest.raises(DatabaseCrashedError) as crashed:
+            manager.execute_python("1", opened["instance_id"])
+        assert canonical_path(old_id0) in str(crashed.value)
+        assert canonical_path(new_idb) in str(crashed.value)
+        assert crashed.value.database_state["id0_path"] == canonical_path(old_id0)
+        assert crashed.value.database_state["idb_path"] == canonical_path(new_idb)
+    finally:
+        manager.shutdown()
+        server.stop()
+        server.release_registration()

@@ -18,8 +18,9 @@ from ida_nexus._registry import (
     LOG_DIR,
     DatabaseInstance,
     canonical_path,
+    idb_key,
 )
-from ida_nexus.database_state import probe_database_state
+from ida_nexus.database_state import _has_divergent_id0_path, probe_database_state
 from ida_nexus.errors import (
     DatabaseCrashedError,
     DatabaseSelectionError,
@@ -139,7 +140,7 @@ class DatabaseManager:
         self._worker_cwd = worker_cwd
         self._idle_timeout = float(idle_timeout) if idle_timeout is not None else None
         self._instances: dict[str, _DatabaseSession] = {}
-        self._disconnected_instances: dict[str, str] = {}
+        self._disconnected_instances: dict[str, DatabaseInstance] = {}
         self._disconnected_default: str | None = None
         self._current_instance_id: str | None = None
         self._lock = threading.RLock()
@@ -178,13 +179,17 @@ class DatabaseManager:
             if session is None:
                 return
             self._instances.pop(session.instance_id, None)
-            # A GUI may save its IDB somewhere other than <input>.i64. Retain
-            # the actual database identity for crash classification.
-            self._disconnected_instances[session.instance_id] = handle.instance.idb_path
+            entry = handle.instance
+            # A GUI may save its IDB somewhere other than <input>.i64 and keep
+            # using its pre-Save-As .id0. Retain the full identity for crash probing.
+            self._disconnected_instances[session.instance_id] = entry
             if self._current_instance_id == session.instance_id:
                 self._current_instance_id = None
                 self._disconnected_default = session.instance_id
-        database_state = probe_database_state(handle.instance.idb_path)
+        database_state = probe_database_state(
+            entry.idb_path,
+            id0_path=entry.id0_path or None,
+        )
         self._emit(
             "database_disconnected",
             instance_id=session.instance_id,
@@ -214,12 +219,18 @@ class DatabaseManager:
             with self._lock:
                 if self._shutdown_started:
                     raise DatabaseSelectionError("database manager is shutting down")
+                is_idb_request = resolved_path.lower().endswith((".i64", ".idb"))
+                expected_request_key = idb_key(resolved_path) if is_idb_request else ""
                 candidate = next(
                     (
                         session
                         for session in self._instances.values()
                         if session.requested_path == resolved_path
                         and session.handle.connected
+                        and (
+                            not is_idb_request
+                            or session.handle.instance.idb_key == expected_request_key
+                        )
                     ),
                     None,
                 )
@@ -311,7 +322,7 @@ class DatabaseManager:
     def _disconnected_error(
         self,
         instance_id: str,
-        disconnected: str | None = None,
+        disconnected: DatabaseInstance | str | None = None,
     ) -> NexusError:
         if disconnected is None:
             with self._lock:
@@ -320,16 +331,30 @@ class DatabaseManager:
                 # callback. A request can observe failure in that interval.
                 session = self._instances.get(instance_id)
                 if disconnected is None and session is not None:
-                    disconnected = session.handle.instance.idb_path
+                    disconnected = session.handle.instance
         if disconnected is not None:
-            database_state = probe_database_state(disconnected)
-            if database_state["state"] == "crashed":
-                return DatabaseCrashedError(
-                    f"database worker for instance {instance_id} crashed and left "
-                    f"a dirty unpacked database at {database_state['id0_path']}; "
-                    "call open_database() to recover it",
-                    database_state,
+            if isinstance(disconnected, DatabaseInstance):
+                database_state = probe_database_state(
+                    disconnected.idb_path,
+                    id0_path=disconnected.id0_path or None,
                 )
+            else:
+                database_state = probe_database_state(disconnected)
+            if database_state["state"] == "crashed":
+                if _has_divergent_id0_path(database_state):
+                    message = (
+                        f"database worker for instance {instance_id} crashed and left "
+                        f"a dirty unpacked database at {database_state['id0_path']} "
+                        f"while serving {database_state['idb_path']}; inspect both "
+                        "paths before calling open_database()"
+                    )
+                else:
+                    message = (
+                        f"database worker for instance {instance_id} crashed and left "
+                        f"a dirty unpacked database at {database_state['id0_path']}; "
+                        "call open_database() to recover it"
+                    )
+                return DatabaseCrashedError(message, database_state)
         return DatabaseSelectionError(
             f"database instance {instance_id} disconnected since it was last used "
             "and is no longer valid; call list_databases() and open_database() again"

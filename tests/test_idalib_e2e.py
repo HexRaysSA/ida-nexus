@@ -1190,3 +1190,43 @@ def test_gui_open_starts_ida_and_other_clients_attach(source, worker_backend):
         assert reopened.execute_python(READ_NAME)["result"] == "from_gui"
     finally:
         reopened.close(wait_for_database=True, timeout=30)
+
+
+def test_save_as_refreshes_registration_and_blocks_pre_save_as_path(
+    source, open_handle
+):
+    from ida_nexus._registry import canonical_path
+
+    old_idb = Path(f"{source}.i64")
+    old_id0 = Path(f"{source}.id0")
+    new_idb = source.with_name("renamed.i64")
+
+    handle = open_handle(source)
+    assert handle.instance.id0_path == canonical_path(old_id0)
+
+    handle.execute_python(
+        "import ida_loader\n"
+        f"new_path = {str(new_idb)!r}\n"
+        "ida_loader.set_path(ida_loader.PATH_TYPE_IDB, new_path)\n"
+        "assert ida_loader.save_database(new_path, 0)\n"
+        "True\n"
+    )
+
+    deadline = time.monotonic() + 5.0
+    while (
+        handle.instance.idb_path != canonical_path(new_idb)
+        and time.monotonic() < deadline
+    ):
+        time.sleep(0.02)
+    assert handle.instance.idb_path == canonical_path(new_idb)
+    assert handle.instance.id0_path == canonical_path(old_id0)
+
+    # Opening the new Save As path attaches to the same worker instead of spawning a second one.
+    peer = open_handle(new_idb)
+    assert peer.instance.record_id == handle.instance.record_id
+
+    # Opening the pre-Save-As .i64 must fail with DatabaseBusyError while .id0 is still held.
+    with pytest.raises(DatabaseBusyError) as busy:
+        DatabaseHandle.open(str(old_idb), options=DatabaseOpenOptions(spawn=False))
+    assert canonical_path(new_idb) in str(busy.value)
+    assert canonical_path(old_id0) in str(busy.value)

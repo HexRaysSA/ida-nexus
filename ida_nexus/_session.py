@@ -70,14 +70,19 @@ def validate_lease_grace(lease_grace: float) -> float:
     return lease_grace
 
 
-def current_database_paths() -> tuple[str, str]:
-    """Resolved IDB and input paths of the database IDA has open."""
+def current_database_paths() -> tuple[str, str, str]:
+    """Resolved IDB, input, and active .id0 paths of the database IDA has open."""
     import ida_loader
     import ida_nalt
 
     idb_path = ida_loader.get_path(ida_loader.PATH_TYPE_IDB) or ""
     exe_path = ida_nalt.get_input_file_path() or ""
-    return resolve_or_keep(idb_path), resolve_or_keep(exe_path)
+    id0_path = ida_loader.get_path(ida_loader.PATH_TYPE_ID0) or ""
+    return (
+        resolve_or_keep(idb_path),
+        resolve_or_keep(exe_path),
+        resolve_or_keep(id0_path),
+    )
 
 
 def save_current_database() -> str:
@@ -177,6 +182,7 @@ class NexusSession:
         self.database: Any = None
         self.runtime: IDARuntime | None = None
         self.server: NexusHTTPServer | None = None
+        self._last_raw_paths: tuple[str, str, str] | None = None
 
     def hook_analysis(self) -> None:
         """Track autoanalysis; hosts call this once IDA's kernel is final.
@@ -195,6 +201,29 @@ class NexusSession:
                 self.analysis_state, disabled_is_complete=disabled_is_complete
             )
 
+    def sync_database_paths(self) -> None:
+        """Refresh the published registry record if IDA's database paths changed."""
+        server = self.server
+        if server is None:
+            return
+        import ida_loader
+        import ida_nalt
+
+        raw = (
+            ida_loader.get_path(ida_loader.PATH_TYPE_IDB) or "",
+            ida_nalt.get_input_file_path() or "",
+            ida_loader.get_path(ida_loader.PATH_TYPE_ID0) or "",
+        )
+        if raw == self._last_raw_paths or not raw[0]:
+            return
+        updated = server.update_identity(
+            idb_path=resolve_or_keep(raw[0]),
+            exe_path=resolve_or_keep(raw[1]),
+            id0_path=resolve_or_keep(raw[2]),
+        )
+        if updated is not None:
+            self._last_raw_paths = raw
+
     def start(self, *, autoanalysis: bool) -> NexusHTTPServer:
         """Attach to the open database, publish it, and optionally analyze it."""
         # A GUI plugin can publish before its bootstrap runs. Revoke cleanup
@@ -203,10 +232,21 @@ class NexusSession:
         if self.server is not None:
             return self.server
         _prepare_ida_domain()
+        import ida_loader
+        import ida_nalt
         from ida_domain import Database
 
         self.hook_analysis()
-        idb_path, exe_path = current_database_paths()
+        raw_paths = (
+            ida_loader.get_path(ida_loader.PATH_TYPE_IDB) or "",
+            ida_nalt.get_input_file_path() or "",
+            ida_loader.get_path(ida_loader.PATH_TYPE_ID0) or "",
+        )
+        idb_path, exe_path, id0_path = (
+            resolve_or_keep(raw_paths[0]),
+            resolve_or_keep(raw_paths[1]),
+            resolve_or_keep(raw_paths[2]),
+        )
         database = Database.open()
         self.reconcile_autoanalysis(disabled_is_complete=self.backend == "gui")
         identity = InstanceIdentity(
@@ -214,6 +254,7 @@ class NexusSession:
             exe_path=exe_path,
             backend=self.backend,
             managed=self.managed,
+            id0_path=id0_path,
         )
         runtime = IDARuntime(
             backend=self.backend,
@@ -221,6 +262,7 @@ class NexusSession:
             analysis_state=self.analysis_state,
             idb_change_state=self.idb_change_state,
             unattributed_operation_label=self.unattributed_operation_label,
+            on_after_operation=self.sync_database_paths,
         )
         server = NexusHTTPServer(
             runtime,
@@ -242,6 +284,7 @@ class NexusSession:
                 # ida-domain database has detached from the IDB.
                 server.release_registration()
             raise
+        self._last_raw_paths = raw_paths
         self.database = database
         self.runtime = runtime
         self.server = server

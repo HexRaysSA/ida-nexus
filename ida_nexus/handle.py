@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from types import TracebackType
 from typing import Any, Self
 
@@ -14,6 +15,7 @@ from ._resolver import resolve_instance
 from .database_state import (
     DatabaseFileState,
     DatabaseRecovery,
+    _has_divergent_id0_path,
     probe_database_state,
 )
 from .errors import (
@@ -539,8 +541,33 @@ class DatabaseHandle:
 
     @staticmethod
     def _crashed_database_state(entry: DatabaseInstance) -> DatabaseFileState | None:
-        state = probe_database_state(entry.idb_path)
+        state = probe_database_state(
+            entry.idb_path,
+            id0_path=entry.id0_path or None,
+        )
         return state if state["state"] == "crashed" else None
+
+    def _apply_health_update(self, payload: dict[str, Any]) -> None:
+        idb_path = payload.get("idb_path")
+        new_idb_key = payload.get("idb_key")
+        if (
+            not isinstance(idb_path, str)
+            or not idb_path
+            or not isinstance(new_idb_key, str)
+        ):
+            return
+        exe_path = payload.get("exe_path")
+        id0_path = payload.get("id0_path")
+        with self._lock:
+            current = self._instance
+            updated = replace(
+                current,
+                idb_path=idb_path,
+                idb_key=new_idb_key,
+                exe_path=exe_path if isinstance(exe_path, str) else current.exe_path,
+                id0_path=id0_path if isinstance(id0_path, str) else current.id0_path,
+            )
+            self._instance = updated
 
     def _monitor_lease(self) -> None:
         with self._lock:
@@ -556,7 +583,14 @@ class DatabaseHandle:
                         break
                     line = line.rstrip(b"\r\n")
                     if not line:
-                        if event_name == b"lease_expired":
+                        if event_name == b"health":
+                            try:
+                                payload = json.loads(b"\n".join(event_data))
+                            except (UnicodeDecodeError, json.JSONDecodeError):
+                                payload = None
+                            if isinstance(payload, dict):
+                                self._apply_health_update(payload)
+                        elif event_name == b"lease_expired":
                             try:
                                 payload = json.loads(b"\n".join(event_data))
                             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -581,10 +615,16 @@ class DatabaseHandle:
             return
         crash_state = self._crashed_database_state(self.instance)
         if crash_state is not None:
-            reason = (
-                "database process crashed and left a dirty unpacked database at "
-                f"{crash_state['id0_path']}"
-            )
+            if _has_divergent_id0_path(crash_state):
+                reason = (
+                    "database process crashed and left a dirty unpacked database at "
+                    f"{crash_state['id0_path']} while serving {crash_state['idb_path']}"
+                )
+            else:
+                reason = (
+                    "database process crashed and left a dirty unpacked database at "
+                    f"{crash_state['id0_path']}"
+                )
         self._mark_disconnected(reason)
 
     def _mark_disconnected(self, reason: str) -> None:
@@ -712,12 +752,20 @@ class DatabaseHandle:
                 self._discard_rpc_connection(connection)
                 crash_state = self._crashed_database_state(entry)
                 if crash_state is not None:
-                    raise DatabaseCrashedError(
-                        "database process crashed while handling the request and left "
-                        f"a dirty unpacked database at {crash_state['id0_path']}; "
-                        "open a new handle to recover it",
-                        crash_state,
-                    ) from exc
+                    if _has_divergent_id0_path(crash_state):
+                        message = (
+                            "database process crashed while handling the request and "
+                            f"left a dirty unpacked database at {crash_state['id0_path']} "
+                            f"while serving {crash_state['idb_path']}; inspect both "
+                            "paths before reopening"
+                        )
+                    else:
+                        message = (
+                            "database process crashed while handling the request and "
+                            f"left a dirty unpacked database at {crash_state['id0_path']}; "
+                            "open a new handle to recover it"
+                        )
+                    raise DatabaseCrashedError(message, crash_state) from exc
                 raise NexusConnectionError(f"Nexus request failed: {exc}") from exc
             finally:
                 if operation_id is not None:

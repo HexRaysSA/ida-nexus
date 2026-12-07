@@ -180,3 +180,98 @@ def test_probe_health_reports_timeout_cleanly(published, monkeypatch):
 
     monkeypatch.setattr(registry.http.client, "HTTPConnection", TimeoutConnection)
     assert registry.probe_health(entry, timeout=0.1) == (False, "timeout")
+
+
+def test_registration_update_refreshes_idb_path_and_preserves_id0_path(tmp_path):
+    old_idb = tmp_path / "x.exe.i64"
+    new_idb = tmp_path / "y.i64"
+    id0 = tmp_path / "x.exe.id0"
+    registration = InstanceRegistration(
+        tmp_path / "registry",
+        InstanceIdentity(
+            str(old_idb), str(tmp_path / "x.exe"), "gui", id0_path=str(id0)
+        ),
+        token="gui-token",
+    )
+    try:
+        first = registration.publish(12345)
+        assert first.id0_path == registry.canonical_path(id0)
+        assert registration.registry_path is not None
+        assert registry.load_registry_entry(registration.registry_path) == first
+        assert first.health_identity()["id0_path"] == first.id0_path
+
+        # Identical identity is a no-op.
+        assert registration.update(registration.identity) is first
+
+        updated = registration.update(
+            InstanceIdentity(
+                str(new_idb), str(tmp_path / "x.exe"), "gui", id0_path=str(id0)
+            )
+        )
+        assert updated is not first
+        assert updated.record_id == first.record_id
+        assert updated.port == first.port
+        assert updated.started_at == first.started_at
+        assert updated.idb_path == registry.canonical_path(new_idb)
+        assert updated.idb_key == registry.idb_key(new_idb)
+        assert updated.id0_path == registry.canonical_path(id0)
+        assert registry.load_registry_entry(registration.registry_path) == updated
+    finally:
+        registration.release()
+
+
+def test_load_registry_entry_tolerates_missing_id0_path_from_older_peer(published):
+    registration, entry = published
+    assert registration.registry_path is not None
+    payload = entry._registry_payload()
+    assert "id0_path" not in payload
+    assert "id0_path" not in entry.health_identity()
+    loaded = registry.load_registry_entry(registration.registry_path)
+    assert loaded.id0_path == ""
+
+
+def test_sync_database_paths_retries_after_transient_update_failure(
+    tmp_path, monkeypatch
+):
+    import sys
+    from types import SimpleNamespace
+
+    from ida_nexus._session import NexusSession
+
+    new_idb = str(tmp_path / "y.i64")
+    exe = str(tmp_path / "x.exe")
+    id0 = str(tmp_path / "x.exe.id0")
+    fake_loader = SimpleNamespace(
+        PATH_TYPE_IDB=1,
+        PATH_TYPE_ID0=2,
+        get_path=lambda kind: new_idb if kind == 1 else id0,
+    )
+    fake_nalt = SimpleNamespace(get_input_file_path=lambda: exe)
+    monkeypatch.setitem(sys.modules, "ida_loader", fake_loader)
+    monkeypatch.setitem(sys.modules, "ida_nalt", fake_nalt)
+
+    attempts: list[tuple[str, str, str]] = []
+
+    class FlakyServer:
+        def update_identity(self, *, idb_path, exe_path, id0_path):
+            attempts.append((idb_path, exe_path, id0_path))
+            if len(attempts) == 1:
+                raise OSError("transient sharing violation")
+            return object()
+
+    session = NexusSession(backend="gui", managed=False)
+    session.server = FlakyServer()  # type: ignore[assignment]
+    session._last_raw_paths = (str(tmp_path / "x.exe.i64"), exe, id0)
+
+    with pytest.raises(OSError, match="transient sharing violation"):
+        session.sync_database_paths()
+    assert session._last_raw_paths == (str(tmp_path / "x.exe.i64"), exe, id0)
+
+    # Next sync must retry and only cache the new paths once update_identity succeeds.
+    session.sync_database_paths()
+    assert len(attempts) == 2
+    assert session._last_raw_paths == (new_idb, exe, id0)
+
+    # Subsequent sync with unchanged paths is a no-op.
+    session.sync_database_paths()
+    assert len(attempts) == 2
