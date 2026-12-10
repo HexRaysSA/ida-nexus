@@ -680,3 +680,33 @@ def find_gui_owner(
             continue  # stale record: the owning process is gone
         return entry
     return None
+
+
+def find_headless_owner(
+    idb_path: str | os.PathLike[str],
+    registry_dir: str | os.PathLike[str] | None = None,
+) -> DatabaseInstance | None:
+    """Return a live registered headless record that owns ``idb_path``, or None.
+
+    Mirrors :func:`find_gui_owner` for non-GUI backends (``idalib`` and
+    ``idat``): reads records on disk without HTTP probing and confirms liveness
+    through the record's exclusive lifetime lock.
+    """
+    directory = ensure_private_directory(
+        REGISTRY_DIR if registry_dir is None else registry_dir
+    )
+    key = idb_key(idb_path)
+    for entry in read_records(directory):
+        if entry.backend == "gui" or entry.idb_key != key:
+            continue
+        lock = FileLock(directory / f"{entry.record_id}.lock")
+        try:
+            acquirable = lock.try_acquire()
+        except OSError:
+            acquirable = False
+        finally:
+            lock.close()
+        if acquirable:
+            continue  # stale record: the owning process is gone
+        return entry
+    return None

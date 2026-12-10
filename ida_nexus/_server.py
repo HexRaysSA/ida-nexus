@@ -123,6 +123,7 @@ class NexusHTTPServer:
         self._foreground_waiters = 0
         self._running_lease_id: str | None = None
         self._running_operation_id: str | None = None
+        self._operation_running = False
         self._pending_operations: set[tuple[str | None, str]] = set()
         self._cancelled_operations: set[tuple[str | None, str]] = set()
         self._stream_stop = threading.Event()
@@ -589,8 +590,15 @@ class NexusHTTPServer:
                             "The operation was cancelled",
                             status=409,
                         )
+                    if self._draining or self._shutdown_requested:
+                        raise APIError(
+                            "instance_draining",
+                            "The instance is shutting down",
+                            status=503,
+                        )
                     self._running_lease_id = lease_id
                     self._running_operation_id = operation_id
+                    self._operation_running = True
                 try:
                     return operation()
                 finally:
@@ -601,6 +609,7 @@ class NexusHTTPServer:
                         ):
                             self._running_lease_id = None
                             self._running_operation_id = None
+                        self._operation_running = False
                         self._activity.notify_all()
             finally:
                 self._backend_lock.release()
@@ -629,41 +638,73 @@ class NexusHTTPServer:
                 self.backend.cancel_active()
             return True
 
-    def _request_shutdown(self, lease_id: str | None, save: bool) -> None:
-        if lease_id is None:
+    def _request_shutdown(
+        self, lease_id: str | None, save: bool, *, force: bool = False
+    ) -> None:
+        if not force and lease_id is None:
             raise APIError("invalid_lease", "lease_id is required")
+        cancel_active = False
         with self._activity:
-            if not self.identity.managed or self.identity.backend == "gui":
+            if self.identity.backend == "gui":
                 raise APIError(
                     "shutdown_not_supported",
-                    "Only managed idalib workers can be shut down remotely",
+                    "GUI instances cannot be shut down remotely",
                     status=409,
                 )
-            if set(self._leases) != {lease_id}:
-                raise APIError(
-                    "instance_shared",
-                    "The managed worker has another active lease",
-                    status=409,
-                )
-            if (
-                self._active_requests != 1
-                or self._running_operation_id is not None
-                or self._pending_operations
-            ):
-                raise APIError(
-                    "instance_busy",
-                    "The managed worker has another active operation",
-                    status=409,
-                )
+            if not force:
+                if not self.identity.managed:
+                    raise APIError(
+                        "shutdown_not_supported",
+                        "Only managed idalib workers can be shut down remotely",
+                        status=409,
+                    )
+                if set(self._leases) != {lease_id}:
+                    raise APIError(
+                        "instance_shared",
+                        "The managed worker has another active lease",
+                        status=409,
+                    )
+                if (
+                    self._active_requests != 1
+                    or self._running_operation_id is not None
+                    or self._pending_operations
+                ):
+                    raise APIError(
+                        "instance_busy",
+                        "The managed worker has another active operation",
+                        status=409,
+                    )
+            else:
+                cancel_active = self._operation_running
             self._shutdown_requested = True
             self._save_on_shutdown = save
+        if cancel_active:
+            self.backend.cancel_active()
+
+    def _run_shutdown(self) -> None:
+        self.stop()
+        if self.on_shutdown is not None:
+            try:
+                self.on_shutdown()
+            except Exception:
+                logger.exception("Nexus shutdown callback failed")
 
     def _begin_requested_shutdown(self) -> None:
         with self._activity:
             if not self._shutdown_requested or self._draining:
                 return
             self._draining = True
+            for lease in self._leases.values():
+                lease.stop.set()
             self._activity.notify_all()
+        with self._lock:
+            has_watchdog = self._watchdog is not None and self._watchdog.is_alive()
+        if not has_watchdog:
+            threading.Thread(
+                target=self._run_shutdown,
+                name="ida-nexus-shutdown",
+                daemon=True,
+            ).start()
 
     def _health_payload(self) -> dict[str, Any]:
         with self._activity:
@@ -1138,7 +1179,10 @@ class NexusHTTPServer:
                     save = payload.get("save")
                     if not isinstance(save, bool):
                         raise APIError("invalid_save", "save must be a boolean")
-                    self._request_shutdown(lease_id, save)
+                    force = payload.get("force", False)
+                    if not isinstance(force, bool):
+                        raise APIError("invalid_force", "force must be a boolean")
+                    self._request_shutdown(lease_id, save, force=force)
                     return self._success(
                         {"shutting_down": True, "save": save},
                         after_send=self._begin_requested_shutdown,

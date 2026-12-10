@@ -8,7 +8,7 @@ import ida_nexus.plugin
 
 
 class NexusPlugin(idaapi.plugin_t):
-    flags = idaapi.PLUGIN_KEEP
+    flags = idaapi.PLUGIN_FIX | idaapi.PLUGIN_KEEP
     comment = "Authenticated IDA Nexus HTTP API"
     help = ""
     wanted_name = "IDA Nexus"
