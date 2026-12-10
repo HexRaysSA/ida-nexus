@@ -46,7 +46,13 @@ uvx ida-nexus reference "decompile function"
 
 # Execute Python against an IDB (command, script, repl)
 uvx ida-nexus python tests/crackme03/elf -c 'db.functions.get_all()'
+
+# List registered GUI and headless databases
+uvx ida-nexus list
 ```
+
+`list` shows database paths, backends, availability, and any discovery errors
+without opening databases or acquiring leases.
 
 `python` labels resulting database events by input mode: `REPL: interactive` for
 a terminal session, `REPL: stdin` for piped input, `REPL: command` for `-c`,

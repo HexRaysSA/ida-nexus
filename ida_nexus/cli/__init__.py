@@ -9,6 +9,7 @@ from collections.abc import Callable, Sequence
 _COMMAND_HELP = {
     "reference": "query the ida-domain API reference",
     "python": "execute Python against an IDA database",
+    "list": "list registered databases",
 }
 
 _COMMAND_HIDDEN = (
@@ -50,6 +51,10 @@ def _command(name: str) -> Callable[[list[str] | None], int]:
         return cli
     if name in {"python", "exec"}:
         from .python import main
+
+        return main
+    if name == "list":
+        from .databases import main
 
         return main
     if name == "benchmark":
