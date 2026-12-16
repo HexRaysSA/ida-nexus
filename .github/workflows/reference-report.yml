@@ -1,0 +1,93 @@
+name: Reference ranking report
+
+# Posts (and updates) one PR comment comparing reference() output on the PR
+# against its base branch. Informational only: it never fails on a regression.
+
+on:
+  pull_request:
+    paths:
+      - ida_nexus/reference.py
+      - ida_nexus/_reference*.py
+      - tests/fixtures/reference_queries.json
+      - scripts/reference_report.py
+      - .github/workflows/reference-report.yml
+      - pyproject.toml
+      - uv.lock
+
+permissions: {}
+
+concurrency:
+  group: reference-report-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  UV_PYTHON: "3.13"
+  # Keep this aligned with release.yml.
+  UV_VERSION: "0.10.6"
+
+jobs:
+  report:
+    name: Compare reference() with the base branch
+    runs-on: ubuntu-latest
+    # Informational: a crash or API error must not block the PR either.
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write # Post and update the report comment
+    steps:
+      - name: Checkout PR (merged with base)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Checkout base
+        # The merge commit's first parent, not pull_request.base.sha: that can
+        # lag behind the base the merge commit was built on, and the report
+        # would then include unrelated base-branch changes.
+        run: git worktree add --detach .reference-base HEAD^1
+
+      - name: Set up Python with uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Build the report
+        # Both sides run in the PR's environment, so the ida-domain version is
+        # the same and only ranking code differs.
+        run: |
+          uv sync --locked --no-dev
+          uv run --locked --no-dev python scripts/reference_report.py \
+            --base .reference-base --head . --out reference-report \
+            --base-label "$(git rev-parse --short HEAD^1)" \
+            --head-label "$(git rev-parse --short HEAD^2)" > /dev/null
+
+      - name: Upload full outputs
+        id: artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reference-report
+          path: reference-report/
+          retention-days: 30
+
+      - name: Post or update the PR comment
+        # Fork PRs get a read-only token; the artifact still has the report.
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          sed -i "s|{{ARTIFACT_URL}}|${ARTIFACT_URL}|g" reference-report/comment.md
+          marker='<!-- reference-ranking-report -->'
+          comment_id=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" \
+            | head -n 1)
+          if [[ -n "$comment_id" ]]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$comment_id" -F body=@reference-report/comment.md > /dev/null
+          else
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -F body=@reference-report/comment.md > /dev/null
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
