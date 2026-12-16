@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qs
 
+from . import reference
 from ._http import HOST, HTTPResponse, LocalHTTPServer, json_response
 from ._registry import DatabaseInstance, InstanceIdentity, InstanceRegistration
 from ._runtime import USER_CODE_FILENAME, AnalysisState, APIError
@@ -1053,6 +1054,7 @@ class NexusHTTPServer:
                     and path
                     in {
                         "/wait_autoanalysis",
+                        "/reference",
                         "/execute_python",
                         "/cancel_operation",
                         "/save_database",
@@ -1083,6 +1085,14 @@ class NexusHTTPServer:
                             self._operation_id(payload),
                         ),
                     )
+                if method == "POST" and path == "/reference":
+                    term = payload.get("query")
+                    if not isinstance(term, str) or not term.strip():
+                        raise APIError(
+                            "invalid_query", "query must be a non-empty string"
+                        )
+                    # No IDA APIs, user code, or main-thread handoff needed.
+                    return self._success(reference(term))
                 if method == "POST" and path == "/execute_python":
                     code = payload.get("code")
                     if not isinstance(code, str) or not code.strip():

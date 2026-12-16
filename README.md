@@ -41,8 +41,10 @@ for more information on installing the MCP.
 ## CLI
 
 ```bash
-# IDA Domain API reference
+# IDA Python API and plugin reference
 uvx ida-nexus reference "decompile function"
+uvx ida-nexus reference --refresh
+uvx ida-nexus reference --database /path/to/open.i64 "emulation"
 
 # Execute Python against an IDB (command, script, repl)
 uvx ida-nexus python tests/crackme03/elf -c 'db.functions.get_all()'
@@ -60,6 +62,53 @@ and `REPL: script <absolute path>` for a script file. These labels are restored
 between executions like every other `execute_python()` provenance label.
 
 Run `uvx ida-nexus COMMAND --help` for command-specific options.
+
+## Extending the reference
+
+Use `register_reference()` inside IDAPython to publish searchable Markdown
+showing how to use your plugin's Python API. For example, register a document
+when your plugin loads:
+
+```python
+from ida_nexus import register_reference
+
+register_reference(
+    "my_plugin.resources",
+    "List embedded resources with `from my_plugin import resources; print(resources())`.",
+    keywords="extract assets",
+)
+```
+
+Remove the document when your plugin unloads:
+
+```python
+from ida_nexus import unregister_reference
+
+unregister_reference("my_plugin.resources")
+```
+
+Names are unique per interpreter. Registering the same name replaces the document;
+unregistering a missing name is harmless. Subsequent queries see the change.
+Registration publishes text only. It does not expose a callable or add an MCP tool.
+
+Search ranks plugin documents alongside API entries and examples. Use a
+package-qualified name and start the Markdown with a descriptive `# Heading`.
+Include the task and any Python imports the reader needs. If the code runs in a
+separate Python client rather than inside IDA, say so explicitly. Use `keywords`
+for additional search terms, such as `"unicorn emulation lazy mapping"`; these
+terms help rank the document but are not printed as part of it.
+
+`ida_nexus.reference(query)` searches the calling interpreter. `handle.reference(query)`
+searches that live IDA instance. `manager.reference(query, instance_id=None)` uses
+the specified or current instance. The CLI's `--database` selects an already open
+database without launching a worker for it.
+
+With no current database, the manager and CLI share a default reference. On first
+use, Nexus runs `idat` with an empty database and saves the API and startup plugin
+documents for 24 hours. Use `ida-nexus reference --refresh` after installing or
+updating plugins. GUI-only or file-specific registrations require a live instance.
+If `idat` or the IDA plugin is unavailable or disabled, ordinary queries still
+search ida-domain.
 
 ## Python Package (Developers)
 

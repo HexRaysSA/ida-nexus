@@ -14,10 +14,10 @@ os.environ["IDA_NEXUS_STATE_DIR"] = str(_STATE_DIR)
 
 @pytest.fixture(autouse=True)
 def clean_nexus_state() -> Iterator[None]:
-    for name in ("instances", "spawn", "logs"):
+    for name in ("instances", "spawn", "logs", "reference"):
         shutil.rmtree(_STATE_DIR / name, ignore_errors=True)
     yield
-    for name in ("instances", "spawn", "logs"):
+    for name in ("instances", "spawn", "logs", "reference"):
         shutil.rmtree(_STATE_DIR / name, ignore_errors=True)
 
 

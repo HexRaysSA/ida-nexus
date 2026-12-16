@@ -766,6 +766,35 @@ def test_health_registry_and_authentication(tmp_path: Path):
         server.release_registration()
 
 
+def test_reference_contract(tmp_path: Path):
+    from ida_nexus import reference, register_reference, unregister_reference
+
+    server, _ = make_server(tmp_path)
+    try:
+        route = "/reference"
+        query = {"query": "  nexustopic  "}
+        assert request(server, "POST", route, query, token="wrong")[0] == 401
+        for invalid in ({}, {"query": None}, {"query": " "}, {"query": 42}):
+            status, body, _ = request(server, "POST", route, invalid)
+            assert status == 400 and body["error"]["code"] == "invalid_query"
+        status, body, _ = request(
+            server, "POST", route, {**query, "lease_id": "released"}
+        )
+        assert status == 409 and body["error"]["code"] == "lease_released"
+        register_reference("probe.guide", "Example – 使用例", keywords="nexustopic")
+        status, body, _ = request(server, "POST", route, query)
+        assert status == 200 and body == {"ok": True, "result": reference("nexustopic")}
+        assert "Example – 使用例" in body["result"]
+        unregister_reference("probe.guide")
+        status, body, _ = request(server, "POST", route, query)
+        assert status == 200 and "No matching" in body["result"]
+        assert request(server, "GET", "/poll_autoanalysis")[1]["complete"] is False
+    finally:
+        unregister_reference("probe.guide")
+        server.stop()
+        server.release_registration()
+
+
 def test_execute_wait_and_save_routes(tmp_path: Path):
     server, backend = make_server(tmp_path)
     try:

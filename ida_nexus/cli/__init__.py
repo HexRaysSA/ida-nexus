@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable, Sequence
 
 _COMMAND_HELP = {
-    "reference": "query the ida-domain API reference",
+    "reference": "search IDA Python API and plugin documentation",
     "python": "execute Python against an IDA database",
     "list": "list registered databases",
 }

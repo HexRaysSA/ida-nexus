@@ -13,7 +13,7 @@ reference_module = importlib.import_module("ida_nexus.reference")
 def result_names(query: str) -> list[str]:
     return re.findall(
         r"^(?:method|class|function|module) ([\w.]+)",
-        reference_module.reference(query).split("\n\nExamples:\n\n", 1)[0],
+        reference_module.reference(query),
         re.MULTILINE,
     )
 
@@ -43,6 +43,11 @@ def test_transcript_task_coverage(case: dict) -> None:
         ("ida_domain.names.Names.get_at", "ida_domain.names.Names.get_at"),
         ("Xrefs.to_ea", "ida_domain.xrefs.Xrefs.to_ea"),
         ("read bytes at address", "ida_domain.bytes.Bytes.get_bytes_at"),
+        ("list strings", "ida_domain.strings.Strings.get_all"),
+        ("enumerate functions", "ida_domain.functions.Functions.get_all"),
+        ("functions add function", "ida_domain.functions.Functions.create"),
+        ("xrefs to address", "ida_domain.xrefs.Xrefs.to_ea"),
+        ("xrefs from address", "ida_domain.xrefs.Xrefs.from_ea"),
     ],
 )
 def test_installed_api_queries(query: str, expected: str) -> None:

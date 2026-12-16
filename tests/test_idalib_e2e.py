@@ -1230,3 +1230,34 @@ def test_save_as_refreshes_registration_and_blocks_pre_save_as_path(
         DatabaseHandle.open(str(old_idb), options=DatabaseOpenOptions(spawn=False))
     assert canonical_path(new_idb) in str(busy.value)
     assert canonical_path(old_id0) in str(busy.value)
+
+
+def test_reference_export_and_live_registration(source, open_handle, worker_backend):
+    from ida_nexus import _reference_cache as cache
+
+    if worker_backend == "idat":
+        snapshot = cache.refresh_reference(force=True)
+        assert snapshot.version
+        assert snapshot.entries.items
+        assert "ida_domain.names.Names.get_at" in cache.default_reference(
+            "Names.get_at"
+        )
+    else:
+        with pytest.raises(WorkerStartError, match="IDA_NEXUS_IDALIB_ONLY"):
+            cache.refresh_reference(force=True)
+        assert "ida_domain.names.Names.get_at" in cache.default_reference(
+            "Names.get_at"
+        )
+
+    handle = open_handle(source)
+    handle.execute_python(
+        "from ida_nexus import register_reference\n"
+        "register_reference('e2e.plugin', 'use e2e_helper()', keywords='e2erefprobe')\n"
+    )
+    live = handle.reference("e2erefprobe")
+    assert "e2e.plugin" in live and "use e2e_helper()" in live
+    handle.execute_python(
+        "from ida_nexus import unregister_reference\n"
+        "unregister_reference('e2e.plugin')\n"
+    )
+    assert "use e2e_helper()" not in handle.reference("e2erefprobe")
