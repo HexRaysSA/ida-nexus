@@ -39,7 +39,8 @@ connection expresses one client's interest in an already-running database.
 | `ida_nexus/handle.py` | Public `DatabaseHandle`, exact instance attachment, SSE lease and IDB-event streams, reusable HTTP RPC, execution, analysis polling/waiting, saving, and exclusive worker shutdown. |
 | `ida_nexus/manager.py` | Protocol-agnostic database attachment, local selection and discovery, lease cleanup, and lifecycle events. |
 | `ida_nexus/_runtime.py` | Serializes IDA operations onto IDA's main thread and provides the Nexus Python runtime. |
-| `ida_nexus/reference.py` | Ranks ida-domain entries, examples and registered documents together. API statistics and exception hints are independent of installed plugins. |
+| `ida_nexus/reference.py` | Extracts Python API entries from ASTs and ranks them alongside examples and registered guides. |
+| `ida_nexus/_reference_packages.py` | Resolves installed `ida_nexus.reference` entry points and statically maps definitions to public names. |
 | `ida_nexus/_reference_cache.py` | Builds the default document snapshot with `idat -t` and the one-shot `_bootstrap/ida_nexus_reference.py` script. |
 | `ida_nexus/paths.py` | Resolves the shared state root, the IDA installation (`IDADIR` or `ida-config.json`), its `ida`/`idat` executables, and whether a plugin depending on ida-nexus is installed. |
 | `ida_nexus/cli/` | Implements the single `ida-nexus` entry point plus reference, execution, benchmark, and internal worker command adapters. |
@@ -51,9 +52,9 @@ connection expresses one client's interest in an already-running database.
   instances/<record-id>.json       published instance metadata
   instances/<record-id>.lock       held for the instance lifetime
   spawn/<idb-key>.lock             serializes worker creation
-  reference/v2-<key>.json          default API, examples, and startup plugin documents
-  reference/v2-<key>.lock          serializes default reference refreshes
-  reference/v2-<key>.failed        suppresses automatic retries for 60s after export failure
+  reference/v3-<key>.json          default API, packages, examples and startup plugin documents
+  reference/v3-<key>.lock          serializes default reference refreshes
+  reference/v3-<key>.failed        suppresses automatic retries for 60s after export failure
   logs/<suffix>.log                worker output (idalib stdout/stderr, or IDA's -L log)
   logs/<suffix>.console.log        child stdout/stderr from process creation onward
   sessions/                         adapter-owned semantic sessions (IDA MCP)
@@ -411,6 +412,19 @@ Markdown content must be nonblank. `unregister_reference(name: str) -> None`
 is idempotent. Searches already in progress may finish with the previous set;
 the next search sees a completed change. There are no provider callbacks.
 
+`ida_nexus.reference` entry points name Python packages or modules, not
+callables. Discovery runs once per IDA interpreter, including the empty-database
+exporter. Nexus uses installed file records or resolves the top-level module
+for editable installs. It never loads an entry point or imports its parents.
+Only explicit imports within the selected source tree are resolved; wildcard
+imports and dynamically computed exports are not evaluated. An invalid provider
+is logged and skipped. Adapters only consume the exported documents.
+
+`set_ida_domain_reference_enabled(enabled: bool) -> None` controls the built-in
+API and examples together, defaulting to true per interpreter. The last call
+wins. Disabled sources are absent from exports. Neither discovery nor this
+switch changes the raw ida-domain entries used by exception hints.
+
 `reference(query: str) -> str` is local. `DatabaseHandle.reference(query)`
 queries one authenticated server. `DatabaseManager.reference(query, instance_id=None)`
 selects that server or the default snapshot; `instance_id` is not a wire field.
@@ -420,8 +434,9 @@ is a successful text result, not an error. Clients should display the result,
 not parse its headings. Scoring, order, formatting, output budgets, private
 snapshot fields and package discovery are not part of this wire contract.
 
-The ranker uses the API corpus as a fixed term-frequency baseline, so installing
-unrelated documents cannot change API scores. Each guide is scored using its
+The ranker scores discovered symbols like built-in symbols but uses only
+ida-domain to estimate term rarity and average field lengths. Installing
+unrelated packages cannot change existing scores. Each guide is scored using its
 name, optional keywords, leading Markdown heading and text. A direct symbol
 lookup takes precedence over prose. The results share one relevance ordering
 and output budget.

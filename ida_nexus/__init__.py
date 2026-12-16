@@ -65,6 +65,7 @@ if TYPE_CHECKING:
         get_ida_domain_version,
         reference,
         register_reference,
+        set_ida_domain_reference_enabled,
         unregister_reference,
     )
 
@@ -134,6 +135,7 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "get_ida_domain_version",
         "reference",
         "register_reference",
+        "set_ida_domain_reference_enabled",
         "unregister_reference",
     ),
 }
@@ -192,6 +194,7 @@ __all__ = [
     "reference",
     "register_reference",
     "remote_ida",
+    "set_ida_domain_reference_enabled",
     "unregister_reference",
     "wait_database_released",
 ]

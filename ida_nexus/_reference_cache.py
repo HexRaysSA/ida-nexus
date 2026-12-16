@@ -28,7 +28,7 @@ from .reference import (
     _search,
 )
 
-_SNAPSHOT_VERSION = 2  # Bump for document format changes, not scoring changes.
+_SNAPSHOT_VERSION = 3  # Bump for document format changes, not scoring changes.
 _MAX_AGE = 24 * 60 * 60
 _LOG_TAIL_LIMIT = 16 * 1024
 _BOOTSTRAP = Path(__file__).resolve().with_name("_bootstrap") / "ida_nexus_reference.py"
@@ -48,12 +48,11 @@ def _cache_path(idat: Path) -> Path:
 
 def _read(path: Path) -> _Reference:
     data = json.loads(path.read_bytes())
-    if (
-        not isinstance(data, dict)
-        or not isinstance(data.get("version"), str)
-        or not data["version"]
-    ):
+    if not isinstance(data, dict) or "version" not in data:
         raise ValueError("Invalid reference snapshot")
+    version = data["version"]  # null when the exporting plugin disabled ida-domain
+    if version is not None and (not isinstance(version, str) or not version):
+        raise ValueError("Invalid ida-domain version")
 
     def section(key: str, *extra_fields: str) -> list[dict[str, str]]:
         items = data.get(key)
@@ -65,10 +64,14 @@ def _read(path: Path) -> _Reference:
             raise ValueError(f"Invalid reference {key}")
         return items
 
+    entries = section("entries", "doc")
+    examples = section("examples", "doc", "path")
+    if version is None and (entries or examples):
+        raise ValueError("Unexpected ida-domain documents")
     return _Reference(
-        data["version"],
-        _ReferenceIndex.build(section("entries", "doc")),
-        _GuideIndex(section("examples", "doc", "path")),
+        version,
+        _ReferenceIndex.build(entries, section("packages", "doc", "keywords")),
+        _GuideIndex(examples),
         _GuideIndex(section("documents", "keywords")),
     )
 

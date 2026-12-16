@@ -19,6 +19,7 @@ def _main() -> int:
                 {
                     "version": index.version,
                     "entries": index.entries.items,
+                    "packages": index.entries.packages,
                     "examples": index.examples.items,
                     "documents": index.documents.items,
                 },

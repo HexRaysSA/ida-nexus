@@ -88,6 +88,7 @@ def exporter(tmp_path, monkeypatch):
         snapshot = {
             "version": "test",
             "entries": [],
+            "packages": [],
             "examples": [],
             "documents": [
                 {"name": "probe", "keywords": "", "content": f"export {len(calls)}"}
@@ -142,6 +143,7 @@ def test_cached_snapshot_invalidates_even_with_identical_mtime(exporter, tmp_pat
             {
                 "version": "test",
                 "entries": [],
+                "packages": [],
                 "examples": [],
                 "documents": [{"name": "probe", "keywords": "", "content": "replaced"}],
             }

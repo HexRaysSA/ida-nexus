@@ -9,9 +9,10 @@ import re
 import sys
 import threading
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from itertools import pairwise
+from functools import cache
+from itertools import chain, pairwise
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -134,21 +135,26 @@ def _build_reference_spec() -> dict[str, Any]:
         return _build_reference_spec_unlocked()
 
 
-def _build_reference_spec_unlocked() -> dict[str, Any]:
-    global _REFERENCE_SPEC_CACHE
-
+def _domain_modules() -> Iterator[tuple[str, str, ast.Module]]:
     package_root = _find_ida_domain_package_path()
-    source_root = package_root.parent
-
-    entries: list[dict[str, Any]] = []
-
     for path in sorted(package_root.rglob("*.py")):
         if "__pycache__" in path.parts or "_examples" in path.parts:
             continue
 
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(path))
-        module_name = _module_name_for(path, package_root)
+        yield (
+            _module_name_for(path, package_root),
+            _relative_path(path, package_root.parent),
+            tree,
+        )
+
+
+def _extract_entries(
+    modules: Iterable[tuple[str, str, ast.Module]],
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for module_name, filename, tree in modules:
         module_doc = ast.get_docstring(tree) or ""
         entries.append(
             {
@@ -156,10 +162,10 @@ def _build_reference_spec_unlocked() -> dict[str, Any]:
                 "name": module_name,
                 "qualname": module_name,
                 "module": module_name,
-                "file": _relative_path(path, source_root),
+                "file": filename,
                 "line": 1,
                 "doc": module_doc,
-                "visibility": _public_or_private(path.stem),
+                "visibility": _public_or_private(module_name.rsplit(".", 1)[-1]),
             }
         )
 
@@ -172,7 +178,7 @@ def _build_reference_spec_unlocked() -> dict[str, Any]:
                     "qualname": f"{module_name}.{node.name}",
                     "signature": _signature_from_function_node(node),
                     "decorators": [ast.unparse(item) for item in node.decorator_list],
-                    "file": _relative_path(path, source_root),
+                    "file": filename,
                     "line": node.lineno,
                     "doc": ast.get_docstring(node) or "",
                     "visibility": _public_or_private(node.name),
@@ -188,7 +194,7 @@ def _build_reference_spec_unlocked() -> dict[str, Any]:
                     "name": node.name,
                     "qualname": f"{module_name}.{node.name}",
                     "bases": [ast.unparse(base) for base in node.bases],
-                    "file": _relative_path(path, source_root),
+                    "file": filename,
                     "line": node.lineno,
                     "doc": ast.get_docstring(node) or "",
                     "visibility": _public_or_private(node.name),
@@ -208,7 +214,7 @@ def _build_reference_spec_unlocked() -> dict[str, Any]:
                         "decorators": [
                             ast.unparse(item) for item in child.decorator_list
                         ],
-                        "file": _relative_path(path, source_root),
+                        "file": filename,
                         "line": child.lineno,
                         "doc": ast.get_docstring(child) or "",
                         "visibility": _public_or_private(child.name),
@@ -216,6 +222,20 @@ def _build_reference_spec_unlocked() -> dict[str, Any]:
                     }
                     entries.append(method_info)
 
+    return entries
+
+
+def _api_item(entry: dict[str, Any]) -> dict[str, str]:
+    return {
+        "name": entry["qualname"],
+        "doc": entry["doc"],
+        "content": _format_reference_entry(entry),
+    }
+
+
+def _build_reference_spec_unlocked() -> dict[str, Any]:
+    global _REFERENCE_SPEC_CACHE
+    entries = _extract_entries(_domain_modules())
     examples: list[dict[str, Any]] = []
     examples_root = _find_ida_domain_examples_path()
     if examples_root is not None:
@@ -239,19 +259,13 @@ def _build_reference_spec_unlocked() -> dict[str, Any]:
         "version": get_ida_domain_version(),
         "entries": entries,
         "examples": examples,
-        "entry_index": _ReferenceIndex.build(
-            [
-                {
-                    "name": entry["qualname"],
-                    "doc": entry["doc"],
-                    "content": _format_reference_entry(entry),
-                }
-                for entry in entries
-                if entry.get("visibility") == "public"
-                and "._docs." not in entry["qualname"]
-                and "._examples." not in entry["qualname"]
-            ]
-        ),
+        "public": [
+            _api_item(entry)
+            for entry in entries
+            if entry["visibility"] == "public"
+            and "._docs." not in entry["qualname"]
+            and "._examples." not in entry["qualname"]
+        ],
         "example_index": _GuideIndex(examples),
     }
     return _REFERENCE_SPEC_CACHE
@@ -318,19 +332,26 @@ class _BM25Field:
     average_length: float
 
     @classmethod
-    def build(cls, texts: Sequence[str]) -> "_BM25Field":
+    def build(cls, texts: Sequence[str], baseline: int | None = None) -> "_BM25Field":
         frequencies = [Counter(_reference_tokens(text)) for text in texts]
         document_frequency: Counter[str] = Counter()
-        for frequency in frequencies:
+        # Package symbols use the same weights and length scale as ida-domain,
+        # but never contribute to its corpus statistics.
+        count = len(texts) if baseline is None else baseline
+        for frequency in frequencies[:count]:
             document_frequency.update(frequency.keys())
-        count = len(frequencies)
+        for frequency in frequencies[count:]:
+            for term in frequency:
+                document_frequency.setdefault(term, 1)
         lengths = [frequency.total() for frequency in frequencies]
-        average_length = (sum(lengths) / count if count else 0) or 1.0
+        average_length = (sum(lengths[:count]) / count if count else 0) or 1.0
         return cls(
             frequencies=frequencies,
             average_length=average_length,
             length_norms=[_length_norm(length, average_length) for length in lengths],
-            idf={term: _idf(count, n) for term, n in document_frequency.items()},
+            idf={
+                term: _idf(max(1, count), n) for term, n in document_frequency.items()
+            },
         )
 
     def score(self, document: int, terms: set[str]) -> float:
@@ -342,15 +363,29 @@ class _BM25Field:
 @dataclass
 class _ReferenceIndex:
     items: list[dict[str, Any]]
+    packages: list[dict[str, Any]]
+    topics: dict[int, set[str]]
     names: _BM25Field
     docs: _BM25Field
 
     @classmethod
-    def build(cls, items: list[dict[str, Any]]) -> "_ReferenceIndex":
+    def build(
+        cls, items: list[dict[str, Any]], packages: list[dict[str, Any]] | None = None
+    ) -> "_ReferenceIndex":
+        packages = packages or []
+        combined = items + packages
         return cls(
             items=items,
-            names=_BM25Field.build([item["name"] for item in items]),
-            docs=_BM25Field.build([item.get("doc", "") for item in items]),
+            packages=packages,
+            topics={
+                i: _topic_terms(item["keywords"])
+                for i, item in enumerate(packages, len(items))
+                if item["keywords"]
+            },
+            names=_BM25Field.build([item["name"] for item in combined], len(items)),
+            docs=_BM25Field.build(
+                [item.get("doc", "") for item in combined], len(items)
+            ),
         )
 
     @property
@@ -358,17 +393,25 @@ class _ReferenceIndex:
         # IDF of a term occurring once. Also works with a plugin-only snapshot.
         return _idf(max(1, len(self.items)), 1)
 
-    def search(self, query: str) -> list[tuple[float, dict[str, Any]]]:
+    def weight(self, term: str) -> float:
+        ceiling = self.rare_term
+        return min(self.names.idf.get(term, ceiling), self.docs.idf.get(term, ceiling))
+
+    def search(
+        self, query: str, *, exact: str = ""
+    ) -> list[tuple[float, dict[str, Any]]]:
         terms = set(_reference_tokens(query))
         raw = re.findall(r"[a-z0-9_]+", query.casefold())
         # Preserve 'to' vs 'from' before stopword filtering.
         pairs = set(pairwise(raw))
         matches = []
-        for index, item in enumerate(self.items):
+        for index, item in enumerate(chain(self.items, self.packages)):
             score = _API_NAME_WEIGHT * self.names.score(index, terms) + self.docs.score(
                 index, terms
             )
-            if score > 0:
+            if index in self.topics and (matched := terms & self.topics[index]):
+                score += _TOPIC_BOOST * max(map(self.weight, matched))
+            if score > 0 or (exact and item["name"].casefold() == exact):
                 # Match common task verbs only on the requested class, not on
                 # every docstring mentioning a list or another kind of object.
                 owner, _, method = item["name"].casefold().rpartition(".")
@@ -493,6 +536,19 @@ def _format_reference_entry(entry: dict[str, Any]) -> str:
 _documents: dict[str, dict[str, str]] = {}
 _document_lock = threading.Lock()
 _document_index: _GuideIndex | None = None
+_ida_domain_enabled = True
+
+
+def set_ida_domain_reference_enabled(enabled: bool) -> None:
+    """Show or hide ida-domain entries and examples in this interpreter's reference.
+
+    This does not change exception hints, installed packages or registered guides.
+    """
+    global _ida_domain_enabled
+    if not isinstance(enabled, bool):
+        raise TypeError("enabled must be a bool")
+    with _document_lock:
+        _ida_domain_enabled = enabled
 
 
 def register_reference(name: str, content: str, *, keywords: str = "") -> None:
@@ -523,7 +579,7 @@ def unregister_reference(name: str) -> None:
 
 @dataclass(frozen=True)
 class _Reference:
-    version: str
+    version: str | None
     entries: _ReferenceIndex
     examples: _GuideIndex
     documents: _GuideIndex
@@ -533,15 +589,14 @@ class _Reference:
         # an unrelated package must not change the score of any existing hit.
         api = self.entries
         words = list(dict.fromkeys(_reference_tokens(query)))
-        ceiling = api.rare_term
-        weights = {
-            t: min(api.names.idf.get(t, ceiling), api.docs.idf.get(t, ceiling))
-            for t in words
-        }
+        weights = {t: api.weight(t) for t in words}
         target = query.casefold().removesuffix("()")
         # Allow a distribution name in a direct lookup of its Python module.
         module = target.replace("-", "_")
-        hits = [(score, "API entries", item) for score, item in api.search(query)]
+        hits = [
+            (score, "API entries", item)
+            for score, item in api.search(query, exact=module)
+        ]
         for label, index in (
             ("Examples", self.examples),
             ("Additional references", self.documents),
@@ -572,29 +627,45 @@ class _Reference:
         ][:_MAX_RESULTS]
 
 
-def _registered_index() -> _GuideIndex:
+def _registered_index() -> tuple[bool, _GuideIndex]:
     # Published indexes are never mutated, so searches can run outside the lock.
     global _document_index
     with _document_lock:
         if _document_index is None:
             _document_index = _GuideIndex(list(_documents.values()))
-        return _document_index
+        return _ida_domain_enabled, _document_index
+
+
+@cache
+def _installed_entries() -> list[dict[str, Any]]:
+    from ._reference_packages import discover
+
+    return discover()
+
+
+_NO_DOMAIN: dict[str, Any] = {
+    "version": None,
+    "public": [],
+    "example_index": _GuideIndex([]),
+}
 
 
 def _local_reference(*, plugins: bool = True) -> _Reference:
-    # Keep plugin data out of both ida-domain's BM25 statistics and the raw
-    # entries used by _suggest.
-    spec = _build_reference_spec()
-    return _Reference(
-        spec["version"],
-        spec["entry_index"],
-        spec["example_index"],
-        _registered_index() if plugins else _GuideIndex([]),
-    )
+    enabled, documents = _registered_index() if plugins else (True, _GuideIndex([]))
+    spec = _build_reference_spec() if enabled else _NO_DOMAIN
+    # Only inspect installed distributions in an IDA interpreter (including
+    # idalib), never in a standalone Python client or the adapter fallback.
+    discover = plugins and "ida_kernwin" in sys.modules
+    key = "installed_index" if discover else "entry_index"
+    with _SPEC_LOCK:
+        if key not in spec:
+            packages = _installed_entries() if discover else []
+            spec[key] = _ReferenceIndex.build(spec["public"], packages)
+    return _Reference(spec["version"], spec[key], spec["example_index"], documents)
 
 
 def reference(query: str) -> str:
-    """Search ida-domain and the documents registered in this interpreter."""
+    """Search the enabled API sources and guides in this interpreter."""
     if not query.strip():
         raise ValueError("reference query must not be empty")
     return _search(query.strip(), _local_reference())
@@ -605,7 +676,12 @@ def _search(query: str, index: _Reference) -> str:
     display = (
         query if len(query) <= _MAX_DISPLAY_QUERY else query[:_MAX_DISPLAY_QUERY] + "…"
     )
-    output = f"IDA Domain API reference {index.version}\n\nQuery: {display}"
+    title = (
+        f"IDA Domain API reference {index.version}"
+        if index.version
+        else "IDA Python reference"
+    )
+    output = f"{title}\n\nQuery: {display}"
     if not hits:
         return output + (
             "\n\nNo matching public API entries, examples or plugin documents were found. "

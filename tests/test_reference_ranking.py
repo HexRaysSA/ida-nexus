@@ -123,6 +123,7 @@ def test_snapshot_and_live_order_are_identical(publish, tmp_path):
             {
                 "version": local.version,
                 "entries": local.entries.items,
+                "packages": local.entries.packages,
                 "examples": local.examples.items,
                 "documents": local.documents.items,
             }
