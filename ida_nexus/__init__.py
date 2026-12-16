@@ -61,7 +61,13 @@ if TYPE_CHECKING:
     )
     from .options import DatabaseOpenOptions
     from .paths import get_state_dir
-    from .reference import get_ida_domain_version, reference
+    from .reference import (
+        get_ida_domain_version,
+        reference,
+        register_reference,
+        set_ida_domain_reference_enabled,
+        unregister_reference,
+    )
 
 _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     "_remote": (
@@ -128,6 +134,9 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     "reference": (
         "get_ida_domain_version",
         "reference",
+        "register_reference",
+        "set_ida_domain_reference_enabled",
+        "unregister_reference",
     ),
 }
 
@@ -183,7 +192,10 @@ __all__ = [
     "probe_database_state",
     "reachable_path",
     "reference",
+    "register_reference",
     "remote_ida",
+    "set_ida_domain_reference_enabled",
+    "unregister_reference",
     "wait_database_released",
 ]
 
@@ -195,9 +207,8 @@ def __getattr__(name: str) -> Any:
     exports = _MODULE_EXPORTS[submodule]
     module = __import__(f"{__name__}.{submodule}", fromlist=exports)
     namespace = globals()
-    # Populate every sibling export from this submodule so a submodule whose
-    # name matches a public callable (e.g. ``ida_nexus.reference``) never
-    # shadows that callable after another export from the same module loads.
+    # Populate every sibling export so importing get_ida_domain_version or
+    # register_reference also binds the package-level reference function.
     for export in exports:
         namespace[export] = getattr(module, export)
     return namespace[name]

@@ -54,7 +54,21 @@ def test_lazy_package_exports_skip_optional_submodules(statement: str) -> None:
     "code",
     [
         (
-            "from ida_nexus import get_ida_domain_version, reference\n"
+            "import ida_nexus.reference\n"
+            "from ida_nexus.reference import reference, get_ida_domain_version, cli\n"
+            "assert callable(cli) and callable(get_ida_domain_version)\n"
+            "assert ida_nexus.reference('Names.get_at') == reference('Names.get_at')\n"
+        ),
+        (
+            "import ida_nexus\n"
+            "from ida_nexus import reference\n"
+            "from ida_nexus.reference import reference as module_reference\n"
+            "assert ida_nexus.reference is reference is module_reference\n"
+        ),
+        (
+            "import ida_nexus._server\n"
+            "from ida_nexus import reference, register_reference, unregister_reference, get_ida_domain_version\n"
+            "assert callable(register_reference) and callable(unregister_reference)\n"
             "assert callable(get_ida_domain_version)\n"
             "assert callable(reference)\n"
         ),

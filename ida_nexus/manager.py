@@ -426,6 +426,29 @@ class DatabaseManager:
             raise self._disconnected_error(target_id)
         return target_id
 
+    def reference(self, query: str, instance_id: str | None = None) -> str:
+        """Search one live interpreter, or the default reference before attachment."""
+        if instance_id is None:
+            # Do not wait for a background startup open or fail on a
+            # disconnected default: reference still works without a live DB.
+            with self._lock:
+                instance_id = self._current_instance_id
+            if instance_id is None:
+                from ._reference_cache import default_reference
+
+                return default_reference(query)
+        elif not instance_id:
+            raise DatabaseSelectionError("instance_id must not be empty")
+        target_id, session = self._get_session(instance_id)
+        if not session.handle.connected:
+            raise self._disconnected_error(target_id)
+        try:
+            return session.handle.reference(query)
+        except NexusConnectionError:
+            if not session.handle.connected:
+                raise self._disconnected_error(target_id) from None
+            raise
+
     def ensure_autoanalysis(
         self,
         instance_id: str | None,

@@ -81,6 +81,86 @@ def test_repeated_open_preserves_selection_and_one_retained_lease(databases, man
     assert [name for name, _ in events].count("database_reused") == 2
 
 
+def test_reference_uses_selected_instance_without_waiting_for_execution(
+    databases, manager, monkeypatch, capsys
+):
+    from ida_nexus import register_reference, unregister_reference
+    from ida_nexus.cli import main
+
+    value, _ = manager
+    server, first, _ = databases()
+    _, second, _ = databases(gui=True)
+    a = value.open_database(str(first), set_current=True)["instance_id"]
+    b = value.open_database(str(second), set_current=True)["instance_id"]
+    handle = value._instances[a].handle
+    other = value._instances[b].handle
+    monkeypatch.setattr(other, "reference", lambda query: "second")
+    assert value.reference("test") == "second"
+    with pytest.raises(DatabaseSelectionError, match="must not be empty"):
+        value.reference("test", "")
+    with pytest.raises(DatabaseSelectionError):
+        value.reference("test", "missing")
+    with pytest.raises(RemoteError, match="non-empty"):
+        value.reference(" ", a)
+
+    try:
+        register_reference("probe", "live instructions", keywords="nexusprobe")
+        # A reference request must need neither the client's reusable RPC
+        # connection nor the server's serialized IDA operation dispatcher.
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            handle._request_lock,
+            server._backend_lock,
+        ):
+            output = pool.submit(value.reference, "nexusprobe", a).result(timeout=3)
+        assert "live instructions" in output
+        assert main(["reference", "--database", str(first), "nexusprobe"]) == 0
+        assert capsys.readouterr().out == output + "\n"
+        assert value.resolve_instance_id(None) == b
+    finally:
+        unregister_reference("probe")
+    assert "live instructions" not in value.reference("nexusprobe", a)
+
+
+def test_reference_reports_disconnected_instance_and_older_server_404(
+    databases, manager, monkeypatch
+):
+    from ida_nexus._http import json_response
+
+    value, _ = manager
+    server, first, _ = databases()
+    instance_id = value.open_database(str(first), set_current=True)["instance_id"]
+    handle = value._instances[instance_id].handle
+
+    # Simulate an older protocol-10 server without POST /reference.
+    assert server._httpd is not None
+    original_application = server._httpd.application
+
+    def without_reference(method, path, query, body):
+        if path == "/reference":
+            return json_response(404, {"ok": False, "error": "Not Found"})
+        return original_application(method, path, query, body)
+
+    monkeypatch.setattr(server._httpd, "application", without_reference)
+    with pytest.raises(NexusConnectionError, match="update ida-nexus in IDA's Python"):
+        value.reference("Names.get_at", instance_id)
+
+    # Disconnecting the instance surfaces DatabaseSelectionError for explicit id
+    # and falls back to the default reference when instance_id is omitted.
+    monkeypatch.setattr(server._httpd, "application", original_application)
+    monkeypatch.setenv("IDA_NEXUS_IDALIB_ONLY", "1")
+    server.stop()
+    deadline = threading.Event()
+    for _ in range(100):
+        if not handle.connected:
+            break
+        deadline.wait(0.02)
+    assert not handle.connected
+    with pytest.raises(DatabaseSelectionError, match="disconnected"):
+        value.reference("Names.get_at", instance_id)
+    assert "ida_domain.names.Names.get_at" in value.reference("Names.get_at")
+
+
 def test_concurrent_duplicate_opens_retain_one_manager_attachment(databases, manager):
     value, events = manager
     _server, path, _ = databases()

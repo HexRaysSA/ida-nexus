@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from types import TracebackType
 from typing import Any, Self
@@ -708,6 +709,7 @@ class DatabaseHandle:
         timeout: float | None = None,
         unwrap_result: bool = True,
         operation_id: str | None = None,
+        independent: bool = False,
     ) -> Any:
         request_payload = (
             {**payload, "lease_id": self._lease_id}
@@ -717,7 +719,7 @@ class DatabaseHandle:
         if operation_id is not None:
             request_payload["operation_id"] = operation_id
         body = json.dumps(request_payload).encode("utf-8") if method == "POST" else None
-        with self._request_lock:
+        with nullcontext() if independent else self._request_lock:
             if self._closed.is_set():
                 raise NexusConnectionError("database handle is closed")
             if self._disconnected.is_set():
@@ -725,20 +727,27 @@ class DatabaseHandle:
                     self._disconnect_reason or "database instance disconnected"
                 )
             entry = self.instance
-            connection = self._rpc_connection_for(entry, timeout)
+            connection = (
+                http.client.HTTPConnection(HOST, entry.port, timeout=timeout)
+                if independent
+                else self._rpc_connection_for(entry, timeout)
+            )
             if operation_id is not None:
                 with self._lock:
                     self._active_operation_id = operation_id
+            headers = {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {entry._token}",
+            }
+            if independent:
+                headers["Connection"] = "close"
             try:
                 connection.request(
                     method,
                     endpoint,
                     body=body,
-                    headers={
-                        "Accept": "application/json",
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {entry._token}",
-                    },
+                    headers=headers,
                 )
                 response = connection.getresponse()
                 try:
@@ -749,7 +758,8 @@ class DatabaseHandle:
             except (TimeoutError, OSError, http.client.HTTPException) as exc:
                 # Do not retry automatically: a POST may have executed before
                 # the connection failed. The next operation gets a fresh socket.
-                self._discard_rpc_connection(connection)
+                if not independent:
+                    self._discard_rpc_connection(connection)
                 crash_state = self._crashed_database_state(entry)
                 if crash_state is not None:
                     if _has_divergent_id0_path(crash_state):
@@ -768,13 +778,16 @@ class DatabaseHandle:
                     raise DatabaseCrashedError(message, crash_state) from exc
                 raise NexusConnectionError(f"Nexus request failed: {exc}") from exc
             finally:
+                if independent:
+                    connection.close()
                 if operation_id is not None:
                     with self._lock:
                         if self._active_operation_id == operation_id:
                             self._active_operation_id = None
-            with self._lock:
-                if self._rpc_connection is connection:
-                    self._rpc_last_used = time.monotonic()
+            if not independent:
+                with self._lock:
+                    if self._rpc_connection is connection:
+                        self._rpc_last_used = time.monotonic()
 
         try:
             response_payload = json.loads(response_body)
@@ -800,8 +813,21 @@ class DatabaseHandle:
                     status,
                     details,
                 )
+            if status == 404 and endpoint == "/reference":
+                raise NexusConnectionError(
+                    "This IDA instance does not support reference; update ida-nexus in IDA's Python"
+                )
             raise NexusConnectionError(f"Nexus request failed with HTTP {status}")
         return response_payload.get("result") if unwrap_result else response_payload
+
+    def reference(self, query: str) -> str:
+        """Search this instance's API and plugin docs without queuing behind execution."""
+        result = self._request(
+            "/reference", {"query": query}, timeout=30, independent=True
+        )
+        if not isinstance(result, str):
+            raise NexusConnectionError("reference returned an invalid result")
+        return result
 
     def execute_python(
         self,

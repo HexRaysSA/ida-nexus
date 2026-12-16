@@ -39,7 +39,9 @@ connection expresses one client's interest in an already-running database.
 | `ida_nexus/handle.py` | Public `DatabaseHandle`, exact instance attachment, SSE lease and IDB-event streams, reusable HTTP RPC, execution, analysis polling/waiting, saving, and exclusive worker shutdown. |
 | `ida_nexus/manager.py` | Protocol-agnostic database attachment, local selection and discovery, lease cleanup, and lifecycle events. |
 | `ida_nexus/_runtime.py` | Serializes IDA operations onto IDA's main thread and provides the Nexus Python runtime. |
-| `ida_nexus/reference.py` | Builds and searches an AST-based reference from the installed ida-domain package and examples without importing ida-domain in an adapter process. |
+| `ida_nexus/reference.py` | Extracts Python API entries from ASTs and ranks them alongside examples and registered guides. |
+| `ida_nexus/_reference_packages.py` | Resolves installed `ida_nexus.reference` entry points and statically maps definitions to public names. |
+| `ida_nexus/_reference_cache.py` | Builds the default document snapshot with `idat -t` and the one-shot `_bootstrap/ida_nexus_reference.py` script. |
 | `ida_nexus/paths.py` | Resolves the shared state root, the IDA installation (`IDADIR` or `ida-config.json`), its `ida`/`idat` executables, and whether a plugin depending on ida-nexus is installed. |
 | `ida_nexus/cli/` | Implements the single `ida-nexus` entry point plus reference, execution, benchmark, and internal worker command adapters. |
 
@@ -50,6 +52,9 @@ connection expresses one client's interest in an already-running database.
   instances/<record-id>.json       published instance metadata
   instances/<record-id>.lock       held for the instance lifetime
   spawn/<idb-key>.lock             serializes worker creation
+  reference/v3-<key>.json          default API, packages, examples and startup plugin documents
+  reference/v3-<key>.lock          serializes default reference refreshes
+  reference/v3-<key>.failed        suppresses automatic retries for 60s after export failure
   logs/<suffix>.log                worker output (idalib stdout/stderr, or IDA's -L log)
   logs/<suffix>.console.log        child stdout/stderr from process creation onward
   sessions/                         adapter-owned semantic sessions (IDA MCP)
@@ -71,6 +76,14 @@ IDB key, managed flag, and start time. Nexus registry and log directories are
 private to the user; records and worker logs are created with private
 permissions. Adapters are responsible for permissions on their own files under
 the shared state root.
+
+Only the empty-database export populates the reference cache, and only when the
+IDA plugin is installed and `IDA_NEXUS_IDALIB_ONLY` is not set. Its key covers
+the `idat` executable path and modification time, the IDA user directories, and
+`IDAPYTHON_VENV_EXECUTABLE`. A snapshot lasts 24 hours or until
+`ida-nexus reference --refresh` replaces it atomically. Live queries always go
+to one instance; its documents are never merged with the snapshot or persisted
+by the reference service.
 
 ## Database identity
 
@@ -238,6 +251,7 @@ Important routes are:
 | `GET /health?sse=1` | Persistent client lease with periodic heartbeat, optional post-release keepalive, and optional per-lease idle timeout. |
 | `GET /idb_events` | Structured database-operation events after initial autoanalysis finishes. |
 | `POST /release_lease` | Idempotently release one identified client lease. |
+| `POST /reference` | Search this interpreter's current API and plugin documentation. |
 | `POST /execute_python` | Execute Nexus Python against the open database. |
 | `POST /cancel_operation` | Cooperatively cancel one lease-owned operation without releasing the database handle. |
 | `POST /save_database` | Explicitly save a GUI or idalib database. |
@@ -339,6 +353,7 @@ All non-streaming request bodies are JSON objects. The operation contracts are:
 | `GET /health?sse=1` | `text/event-stream`; accepts `lease_id`, bounded post-release `keepalive`, and optional positive `idle_timeout` query values. It emits one initial `health` event and heartbeat comments. A timed managed-idalib lease emits `lease_expired` with its timeout before disconnecting when possible. |
 | `GET /idb_events` | `text/event-stream`; accepts subscribers immediately but installs its structured IDB hook only after initial autoanalysis completes. Each `idb_changed` payload is one event containing `event_name`, nanosecond Unix `timestamp`, monotonically increasing `revision`, event-specific fields, and nullable `origin_id`, `operation_id`, and `operation_label`. `origin_id` is an opaque, one-way-derived identity for the executing lease; it supports handle-local event recognition without disclosing the control-capable `lease_id`. The GUI plugin uses `IDA GUI` as the operation label outside `execute_python()` calls, covering direct UI actions and GUI-process background work. The hook is removed after the final subscriber disconnects. A subscriber that exceeds its bounded queue is disconnected rather than receiving an incomplete history. |
 | `POST /release_lease` | `{lease_id}`; idempotently detaches that lease and returns `{"released":true,"shutdown_pending":bool}`. A true `shutdown_pending` commits final zero-keepalive managed shutdown so the client may wait for the lifetime lock to be released. |
+| `POST /reference` | `{query, lease_id?}`; returns `{"ok":true,"result":"..."}`. The server counts the request as active but does not wait for autoanalysis or run an IDA operation. Older servers using protocol 10 may return HTTP 404; the client then asks the user to update ida-nexus in IDA's Python environment. |
 | `POST /execute_python` | `{code, timeout?, lease_id?, operation_id?, operation_label?, persist_globals?, filename?}`; success is `{"ok":true,"result":{"result":...,"stdout":...,"stderr":...}}`. The optional operation label is opaque display text containing 1 to 1024 characters and at least one non-whitespace character. Persistence defaults to false and requires an active lease. Execution does not implicitly wait for autoanalysis. |
 | `POST /cancel_operation` | `{lease_id, operation_id}`; success is `{"ok":true,"result":{"cancelled":bool}}`. Cancellation is lease-scoped and preserves the handle. |
 | `POST /save_database` | `{lease_id?}`; success is `{"ok":true,"result":{"saved":true,"idb_path":...}}`. |
@@ -388,6 +403,43 @@ object, globals, caches, mutations, and cache eviction. A local per-handle
 installation marker only suppresses redundant checks; it is not an ownership or
 isolation boundary. Lease release does not unload these modules. A source change
 selects a new module name, and normal interpreter teardown releases all versions.
+
+### Reference compatibility
+
+`register_reference(name: str, content: str, *, keywords: str = "") -> None`
+replaces a document by its exact name in the calling interpreter. The name and
+Markdown content must be nonblank. `unregister_reference(name: str) -> None`
+is idempotent. Searches already in progress may finish with the previous set;
+the next search sees a completed change. There are no provider callbacks.
+
+`ida_nexus.reference` entry points name Python packages or modules, not
+callables. Discovery runs once per IDA interpreter, including the empty-database
+exporter. Nexus uses installed file records or resolves the top-level module
+for editable installs. It never loads an entry point or imports its parents.
+Only explicit imports within the selected source tree are resolved; wildcard
+imports and dynamically computed exports are not evaluated. An invalid provider
+is logged and skipped. Adapters only consume the exported documents.
+
+`set_ida_domain_reference_enabled(enabled: bool) -> None` controls the built-in
+API and examples together, defaulting to true per interpreter. The last call
+wins. Disabled sources are absent from exports. Neither discovery nor this
+switch changes the raw ida-domain entries used by exception hints.
+
+`reference(query: str) -> str` is local. `DatabaseHandle.reference(query)`
+queries one authenticated server. `DatabaseManager.reference(query, instance_id=None)`
+selects that server or the default snapshot; `instance_id` is not a wire field.
+`POST /reference` takes a nonblank string `query` and optional active `lease_id`.
+A missing, blank or non-string query returns HTTP 400 `invalid_query`. No matches
+is a successful text result, not an error. Clients should display the result,
+not parse its headings. Scoring, order, formatting, output budgets, private
+snapshot fields and package discovery are not part of this wire contract.
+
+The ranker scores discovered symbols like built-in symbols but uses only
+ida-domain to estimate term rarity and average field lengths. Installing
+unrelated packages cannot change existing scores. Each guide is scored using its
+name, optional keywords, leading Markdown heading and text. A direct symbol
+lookup takes precedence over prose. The results share one relevance ordering
+and output budget.
 
 ### When to bump the version
 
