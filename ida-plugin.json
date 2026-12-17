@@ -19,7 +19,7 @@
       "repository": "https://github.com/HexRaysSA/ida-nexus"
     },
     "pythonDependencies": [
-      "ida-nexus==0.14.4"
+      "ida-nexus>=0.14.4"
     ]
   }
 }

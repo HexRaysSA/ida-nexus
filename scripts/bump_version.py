@@ -134,11 +134,12 @@ def _updated_files(old: str, new: str) -> dict[str, str]:
     )
 
     # The plugin archive ships only the entry point; ida_nexus itself is
-    # installed from PyPI as a pythonDependency, pinned to this same release.
+    # installed from PyPI as a pythonDependency. Allow newer releases so other
+    # plugins (such as ida-mcp) can upgrade the shared Python package.
     texts["ida-plugin.json"] = _replace_exact(
         texts["ida-plugin.json"],
-        f'"ida-nexus=={old}"',
-        f'"ida-nexus=={new}"',
+        f'"ida-nexus>={old}"',
+        f'"ida-nexus>={new}"',
         "ida-plugin.json",
     )
     return texts

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from scripts import bump_version
@@ -24,3 +26,11 @@ def test_next_version(current: str, requested: str, expected: str) -> None:
 
 def test_version_declarations_are_in_sync() -> None:
     assert bump_version.main(["--check"]) == 0
+
+
+def test_bump_preserves_minimum_python_dependency() -> None:
+    current = bump_version._current_version(bump_version._read("pyproject.toml"))
+    new = bump_version._next_version(current, "release-patch")
+    updated = bump_version._updated_files(current, new)
+    metadata = json.loads(updated["ida-plugin.json"])
+    assert metadata["plugin"]["pythonDependencies"] == [f"ida-nexus>={new}"]
