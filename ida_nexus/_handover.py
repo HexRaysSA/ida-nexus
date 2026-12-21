@@ -8,10 +8,10 @@ calls ``ask_buttons()`` before opening.
 This module intercepts ``ui_ask_buttons`` via IDA's ``HT_UI`` notification
 point (probed dynamically so no enum value is hardcoded). When a live headless
 Nexus worker owns the database IDA is opening, the user is offered to move it
-to GUI IDA: the worker saves and exits via an authenticated local HTTP request,
-the plugin waits until the worker's lifetime lock is released, cancels the
-in-progress open (which cannot safely resume after the packed file changed),
-and spawns a fresh GUI IDA window on ``database_closed``.
+to GUI IDA: the plugin cancels the in-progress open (which cannot safely resume
+after the packed file changed) and, on the ``database_closed`` that follows,
+has the worker save and exit via an authenticated local HTTP request, waits
+until the worker's lifetime lock is released, and spawns a fresh GUI IDA window.
 
 On Windows a database the worker has not packed yet cannot be read at all, so
 IDA shows an "access denied" ``warning()`` instead of that prompt. It arrives
@@ -379,7 +379,8 @@ class InstanceHandover:
         self._title = title
         self._registry_dir = registry_dir
         self._hook: HeldDatabaseHook | None = None
-        self._moved_database: str | None = None
+        self._pending_move: tuple[str, DatabaseInstance] | None = None
+        self._finishing_move = False
         self._ida_executable: Path | None = None
 
     def install(self) -> bool:
@@ -394,11 +395,13 @@ class InstanceHandover:
 
     def uninstall(self) -> None:
         hook, self._hook = self._hook, None
-        self._moved_database = None
+        self._pending_move = None
         if hook is not None:
             hook.uninstall()
 
     def claim(self, database: str) -> bool:
+        if self._finishing_move:
+            return False  # our own dialogs, not IDA opening a database
         holder = find_headless_owner(database, registry_dir=self._registry_dir)
         if holder is None:
             return False
@@ -435,6 +438,25 @@ class InstanceHandover:
             self._log(f"{database} stays with headless worker {holder.record_id}")
             return True
 
+        self._pending_move = (database, holder)
+        return True
+
+    def on_database_closed(self) -> None:
+        pending, self._pending_move = self._pending_move, None
+        if pending is None:
+            return
+        database, holder = pending
+        self._finishing_move = True
+        try:
+            self._finish_move(database, holder)
+        finally:
+            self._finishing_move = False
+
+    def _finish_move(self, database: str, holder: DatabaseInstance) -> None:
+        import ida_kernwin
+
+        escaped_database = _escape_ida_format(database)
+        escaped_title = _escape_ida_format(self._title)
         ida_kernwin.show_wait_box(
             "HIDECANCEL\nSaving the database and stopping the headless worker..."
         )
@@ -455,24 +477,12 @@ class InstanceHandover:
                 f"and stop:\n{escaped_reason}\n\n"
                 "The headless worker may still hold the database."
             )
-            return True
-
-        self._log(f"Moved {database} from headless worker {holder.record_id}")
-        self._moved_database = database
-        return True
-
-    def on_database_closed(self) -> None:
-        database, self._moved_database = self._moved_database, None
-        if not database:
             return
 
+        self._log(f"Moved {database} from headless worker {holder.record_id}")
         if not open_database_in_new_ida_window(
             database, executable=self._ida_executable
         ):
-            import ida_kernwin
-
-            escaped_database = _escape_ida_format(database)
-            escaped_title = _escape_ida_format(self._title)
             ida_kernwin.warning(
                 f"TITLE {escaped_title}\n"
                 "The database was moved from the headless worker, but a new IDA "
