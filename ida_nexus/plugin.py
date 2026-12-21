@@ -94,8 +94,9 @@ class _NexusPluginComponent:
             self.log("IDA 9.4 or newer is required")
             return False
 
-        # Intercept IDA's crash-recovery prompt when opening a database already
-        # held by a headless Nexus worker, before any database is open.
+        # Intercept IDA's crash-recovery prompt (on Windows also its "access
+        # denied" warning) when opening a database already held by a headless
+        # Nexus worker, before any database is open.
         title = "IDA MCP" if self.owner == "ida-mcp" else "IDA Nexus"
         handover = InstanceHandover(log=self.log, title=title)
         try:

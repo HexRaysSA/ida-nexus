@@ -12,6 +12,10 @@ to GUI IDA: the worker saves and exits via an authenticated local HTTP request,
 the plugin waits until the worker's lifetime lock is released, cancels the
 in-progress open (which cannot safely resume after the packed file changed),
 and spawns a fresh GUI IDA window on ``database_closed``.
+
+On Windows a database the worker has not packed yet cannot be read at all, so
+IDA shows an "access denied" ``warning()`` instead of that prompt. It arrives
+as ``ui_mbox`` and is claimed the same way.
 """
 
 from __future__ import annotations
@@ -41,6 +45,7 @@ from ._registry import (
 from .paths import WORKER_ENV_VAR, find_ida_executable
 
 _HT_UI = 1
+_CLAIMED_WARNING_RESULT = 1
 _SHUTDOWN_REQUEST_TIMEOUT_SECONDS = 10.0
 _HANDOVER_WAIT_TIMEOUT_SECONDS = 120.0
 _HANDOVER_POLL_INTERVAL_SECONDS = 0.1
@@ -49,6 +54,16 @@ _HANDOVER_POLL_INTERVAL_SECONDS = 0.1
 def _escape_ida_format(text: str) -> str:
     """Escape ``%`` so IDA's printf-style dialogs render literal paths safely."""
     return text.replace("%", "%%")
+
+
+def _mbox_kind(va: int | None) -> int | None:
+    """Read the ``mbox_kind_t`` that leads the arguments of ``ui_mbox``.
+
+    Valid only where ``va_list`` is a plain pointer to the argument slots.
+    """
+    if not va:
+        return None
+    return ctypes.cast(va, ctypes.POINTER(ctypes.c_int))[0]
 
 
 def _load_libida() -> ctypes.CDLL:
@@ -215,6 +230,9 @@ class HeldDatabaseHook:
     IDAPython's ``UI_Hooks`` does not expose ``ui_ask_buttons``, so this hooks
     ``hook_to_notification_point(HT_UI, ...)`` directly via ``ctypes`` and
     probes the ``ui_ask_buttons`` notification code dynamically at install time.
+
+    On Windows it also intercepts the ``warning()`` IDA shows when it cannot
+    read a held database (``ui_mbox`` with ``mbox_warning``), probed likewise.
     """
 
     _CALLBACK_TYPE = ctypes.CFUNCTYPE(
@@ -229,6 +247,7 @@ class HeldDatabaseHook:
         self._libida: ctypes.CDLL | None = None
         self._callback: Any = None
         self._ask_buttons_code: int | None = None
+        self._mbox_code: int | None = None
         self._claiming = False
         self._installed = False
 
@@ -253,27 +272,54 @@ class HeldDatabaseHook:
         ]
         libida.unhook_from_notification_point.restype = ctypes.c_int
 
-        captured: list[int] = []
+        # Only Windows refuses to read files another process holds open, and
+        # only there is ``va_list`` known to be a plain pointer to the slots.
+        claim_warnings = sys.platform == "win32"
+        captured: list[tuple[int, int | None]] = []
 
         @self._CALLBACK_TYPE
-        def probe_cb(_user_data: Any, code: int, _va: Any) -> int:
-            captured.append(code)
+        def probe_cb(_user_data: Any, code: int, va: Any) -> int:
+            try:
+                kind = _mbox_kind(va) if claim_warnings else None
+            except Exception:  # noqa: BLE001 -- never raise across IDA C hook
+                kind = None
+            captured.append((code, kind))
             return int(ida_kernwin.ASKBTN_CANCEL)
 
         if not libida.hook_to_notification_point(_HT_UI, probe_cb, None):
             return False
         try:
             ida_kernwin.ask_buttons("", "", "", ida_kernwin.ASKBTN_CANCEL, "")
+            asked = len(captured)
+            if claim_warnings:
+                ida_kernwin.warning("")
         finally:
             libida.unhook_from_notification_point(_HT_UI, probe_cb, None)
 
-        if not captured:
+        if not asked:
             return False
-        ask_buttons_code = captured[0]
+        ask_buttons_code = captured[0][0]
+        mbox_code: int | None = None
+        if len(captured) > asked:
+            probed_code, kind = captured[asked]
+            if kind == ida_kernwin.mbox_warning:
+                mbox_code = probed_code
 
         @self._CALLBACK_TYPE
-        def ui_cb(_user_data: Any, code: int, _va: Any) -> int:
-            if code != ask_buttons_code or self._claiming:
+        def ui_cb(_user_data: Any, code: int, va: Any) -> int:
+            if self._claiming:
+                return 0
+            if code == ask_buttons_code:
+                claimed_result = int(ida_kernwin.ASKBTN_CANCEL)
+            elif code == mbox_code:
+                # ui_mbox also carries wait boxes and info boxes: leave those.
+                try:
+                    if _mbox_kind(va) != ida_kernwin.mbox_warning:
+                        return 0
+                except Exception:  # noqa: BLE001 -- never raise across IDA C hook
+                    return 0
+                claimed_result = _CLAIMED_WARNING_RESULT
+            else:
                 return 0
             try:
                 if bool(ida_kernwin.cvar.batch):
@@ -291,7 +337,7 @@ class HeldDatabaseHook:
                 claimed = False
             finally:
                 self._claiming = False
-            return int(ida_kernwin.ASKBTN_CANCEL) if claimed else 0
+            return claimed_result if claimed else 0
 
         if not libida.hook_to_notification_point(_HT_UI, ui_cb, None):
             return False
@@ -299,6 +345,7 @@ class HeldDatabaseHook:
         self._libida = libida
         self._callback = ui_cb
         self._ask_buttons_code = ask_buttons_code
+        self._mbox_code = mbox_code
         self._installed = True
         return True
 
@@ -315,6 +362,7 @@ class HeldDatabaseHook:
             self._callback = None
             self._libida = None
             self._ask_buttons_code = None
+            self._mbox_code = None
 
 
 class InstanceHandover:
