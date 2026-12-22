@@ -486,7 +486,7 @@ def test_plugin_init_term_refcounts_multiple_providers(
     )
     monkeypatch.setattr(plugin_mod, "_component", None)
     monkeypatch.setattr(plugin_mod, "_component_refs", 0)
-    monkeypatch.setattr(plugin_mod, "current_database_paths", lambda: ("", ""))
+    monkeypatch.setattr(plugin_mod, "current_database_paths", lambda: ("", "", ""))
     monkeypatch.setattr(plugin_mod.InstanceHandover, "install", lambda self: True)
     monkeypatch.setattr(plugin_mod.InstanceHandover, "uninstall", lambda self: None)
     monkeypatch.setenv("IDA_IS_INTERACTIVE", "1")
