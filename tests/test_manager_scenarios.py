@@ -122,32 +122,14 @@ def test_reference_uses_selected_instance_without_waiting_for_execution(
     assert "live instructions" not in value.reference("nexusprobe", a)
 
 
-def test_reference_reports_disconnected_instance_and_older_server_404(
-    databases, manager, monkeypatch
-):
-    from ida_nexus._http import json_response
-
+def test_reference_reports_disconnected_instance(databases, manager, monkeypatch):
     value, _ = manager
     server, first, _ = databases()
     instance_id = value.open_database(str(first), set_current=True)["instance_id"]
     handle = value._instances[instance_id].handle
 
-    # Simulate an older protocol-10 server without POST /reference.
-    assert server._httpd is not None
-    original_application = server._httpd.application
-
-    def without_reference(method, path, query, body):
-        if path == "/reference":
-            return json_response(404, {"ok": False, "error": "Not Found"})
-        return original_application(method, path, query, body)
-
-    monkeypatch.setattr(server._httpd, "application", without_reference)
-    with pytest.raises(NexusConnectionError, match="update ida-nexus in IDA's Python"):
-        value.reference("Names.get_at", instance_id)
-
     # Disconnecting the instance surfaces DatabaseSelectionError for explicit id
     # and falls back to the default reference when instance_id is omitted.
-    monkeypatch.setattr(server._httpd, "application", original_application)
     monkeypatch.setenv("IDA_NEXUS_IDALIB_ONLY", "1")
     server.stop()
     deadline = threading.Event()

@@ -813,10 +813,6 @@ class DatabaseHandle:
                     status,
                     details,
                 )
-            if status == 404 and endpoint == "/reference":
-                raise NexusConnectionError(
-                    "This IDA instance does not support reference; update ida-nexus in IDA's Python"
-                )
             raise NexusConnectionError(f"Nexus request failed with HTTP {status}")
         return response_payload.get("result") if unwrap_result else response_payload
 
