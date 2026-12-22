@@ -13,6 +13,10 @@ after the packed file changed) and, on the ``database_closed`` that follows,
 has the worker save and exit via an authenticated local HTTP request, waits
 until the worker's lifetime lock is released, and spawns a fresh GUI IDA window.
 
+When the user opens the input file of a database that was never packed, IDA
+asks whether to overwrite the unpacked files. It has not set the database path
+by then, so the path is derived from the file it was asked to open.
+
 On Windows a database the worker has not packed yet cannot be read at all, so
 IDA shows an "access denied" ``warning()`` instead of that prompt. It arrives
 as ``ui_mbox`` and is claimed the same way.
@@ -42,6 +46,7 @@ from ._registry import (
     find_headless_owner,
     protocol_mismatch,
 )
+from .database_state import expected_idb_path
 from .paths import WORKER_ENV_VAR, find_ida_executable
 
 _HT_UI = 1
@@ -64,6 +69,14 @@ def _mbox_kind(va: int | None) -> int | None:
     if not va:
         return None
     return ctypes.cast(va, ctypes.POINTER(ctypes.c_int))[0]
+
+
+def _requested_database() -> str:
+    """The database belonging to the file IDA was asked to open, or ``""``."""
+    import ida_loader
+
+    source = ida_loader.get_path(ida_loader.PATH_TYPE_CMD) or ""
+    return expected_idb_path(source) if source else ""
 
 
 def _load_libida() -> ctypes.CDLL:
@@ -325,6 +338,10 @@ class HeldDatabaseHook:
                 if bool(ida_kernwin.cvar.batch):
                     return 0
                 database = ida_loader.get_path(ida_loader.PATH_TYPE_IDB) or ""
+                if not database and code == ask_buttons_code:
+                    # "Database already exists, overwrite?" comes before IDA
+                    # sets the path. Warnings this early may be unrelated.
+                    database = _requested_database()
                 if not database:
                     return 0
             except Exception:  # noqa: BLE001 -- never raise across IDA C hook

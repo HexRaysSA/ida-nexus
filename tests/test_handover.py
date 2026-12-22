@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from ida_nexus._handover import (
+    HeldDatabaseHook,
     InstanceHandover,
     _escape_ida_format,
     open_database_in_new_ida_window,
@@ -514,3 +515,70 @@ def test_plugin_init_term_refcounts_multiple_providers(
     plugin_mod.term()
     assert plugin_mod._component is None
     assert plugin_mod._component_refs == 0
+
+
+_ASK_BUTTONS_CODE = 7
+
+
+class _FakeLibida:
+    """Runs hooks like the kernel: the probe first, then the installed one."""
+
+    def __init__(self) -> None:
+        self.callback: Any = None
+        self.hook_to_notification_point = MagicMock(side_effect=self._hook)
+        self.unhook_from_notification_point = MagicMock(return_value=1)
+
+    def _hook(self, _hook_type: int, callback: Any, _user_data: Any) -> bool:
+        self.callback = callback
+        return True
+
+
+@pytest.mark.parametrize(
+    ("idb", "requested", "expected"),
+    [
+        ("saved.i64", "saved.i64", "saved.i64"),
+        # Never packed: IDA asks to overwrite before it sets the database path.
+        ("", "sample.elf", "sample.elf.i64"),
+        ("", "", None),
+    ],
+)
+def test_hook_finds_the_database_ida_is_opening(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    idb: str,
+    requested: str,
+    expected: str | None,
+) -> None:
+    def in_tmp(name: str) -> str:
+        return str(tmp_path / name) if name else ""
+
+    libida = _FakeLibida()
+    paths = {"idb": in_tmp(idb), "cmd": in_tmp(requested)}
+    fake_kernwin = types.SimpleNamespace(
+        ASKBTN_CANCEL=-1,
+        mbox_warning=3,
+        ask_buttons=lambda *args: libida.callback(None, _ASK_BUTTONS_CODE, None),
+        warning=lambda *args: None,
+        cvar=types.SimpleNamespace(batch=False),
+    )
+    fake_loader = types.SimpleNamespace(
+        PATH_TYPE_IDB="idb", PATH_TYPE_CMD="cmd", get_path=paths.__getitem__
+    )
+    monkeypatch.setitem(sys.modules, "ida_kernwin", fake_kernwin)
+    monkeypatch.setitem(sys.modules, "ida_loader", fake_loader)
+    monkeypatch.setattr("ida_nexus._handover._load_libida", lambda: libida)
+
+    claimed: list[str] = []
+    hook = HeldDatabaseHook(lambda database: claimed.append(database) or True)
+    assert hook.install() is True
+    try:
+        answer = libida.callback(None, _ASK_BUTTONS_CODE, None)
+    finally:
+        hook.uninstall()
+
+    if expected is None:
+        assert claimed == []
+        assert answer == 0
+    else:
+        assert [Path(path) for path in claimed] == [(tmp_path / expected).resolve()]
+        assert answer == fake_kernwin.ASKBTN_CANCEL
