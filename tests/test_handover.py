@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import http.client
 import json
 import sys
@@ -582,3 +583,50 @@ def test_hook_finds_the_database_ida_is_opening(
     else:
         assert [Path(path) for path in claimed] == [(tmp_path / expected).resolve()]
         assert answer == fake_kernwin.ASKBTN_CANCEL
+
+
+@pytest.mark.parametrize(
+    ("kind", "idb", "claimed_expected"),
+    [
+        ("warning", "held.i64", True),
+        ("info", "held.i64", False),
+        # Before IDA sets the database path a warning may be about anything.
+        ("warning", "", False),
+    ],
+)
+def test_hook_claims_only_warnings_about_the_database(
+    monkeypatch: pytest.MonkeyPatch, kind: str, idb: str, claimed_expected: bool
+) -> None:
+    kinds = {"info": ctypes.c_int(1), "warning": ctypes.c_int(3)}
+    mbox_code = 9
+    libida = _FakeLibida()
+
+    def show(name: str) -> int:
+        return libida.callback(None, mbox_code, ctypes.addressof(kinds[name]))
+
+    fake_kernwin = types.SimpleNamespace(
+        ASKBTN_CANCEL=-1,
+        mbox_warning=kinds["warning"].value,
+        ask_buttons=lambda *args: libida.callback(None, _ASK_BUTTONS_CODE, None),
+        warning=lambda *args: show("warning"),
+        cvar=types.SimpleNamespace(batch=False),
+    )
+    paths = {"idb": idb, "cmd": "held.elf"}
+    fake_loader = types.SimpleNamespace(
+        PATH_TYPE_IDB="idb", PATH_TYPE_CMD="cmd", get_path=paths.__getitem__
+    )
+    monkeypatch.setitem(sys.modules, "ida_kernwin", fake_kernwin)
+    monkeypatch.setitem(sys.modules, "ida_loader", fake_loader)
+    monkeypatch.setattr("ida_nexus._handover._load_libida", lambda: libida)
+    monkeypatch.setattr("ida_nexus._handover._va_list_is_pointer", lambda: True)
+
+    claimed: list[str] = []
+    hook = HeldDatabaseHook(lambda database: claimed.append(database) or True)
+    assert hook.install() is True
+    try:
+        answer = show(kind)
+    finally:
+        hook.uninstall()
+
+    assert claimed == ([idb] if claimed_expected else [])
+    assert bool(answer) is claimed_expected

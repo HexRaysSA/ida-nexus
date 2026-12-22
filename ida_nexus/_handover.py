@@ -19,7 +19,8 @@ by then, so the path is derived from the file it was asked to open.
 
 On Windows a database the worker has not packed yet cannot be read at all, so
 IDA shows an "access denied" ``warning()`` instead of that prompt. It arrives
-as ``ui_mbox`` and is claimed the same way.
+as ``ui_mbox`` and is claimed the same way. So is the "read error" warning on
+Apple silicon when such a database is opened by its future ``.i64`` path.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ import ctypes
 import http.client
 import json
 import os
+import platform
 import subprocess
 import sys
 import time
@@ -61,10 +63,17 @@ def _escape_ida_format(text: str) -> str:
     return text.replace("%", "%%")
 
 
+def _va_list_is_pointer() -> bool:
+    """Whether this ABI's ``va_list`` is a plain pointer to the argument slots."""
+    return sys.platform == "win32" or (
+        sys.platform == "darwin" and platform.machine() == "arm64"
+    )
+
+
 def _mbox_kind(va: int | None) -> int | None:
     """Read the ``mbox_kind_t`` that leads the arguments of ``ui_mbox``.
 
-    Valid only where ``va_list`` is a plain pointer to the argument slots.
+    Valid only if ``_va_list_is_pointer()``.
     """
     if not va:
         return None
@@ -244,8 +253,9 @@ class HeldDatabaseHook:
     ``hook_to_notification_point(HT_UI, ...)`` directly via ``ctypes`` and
     probes the ``ui_ask_buttons`` notification code dynamically at install time.
 
-    On Windows it also intercepts the ``warning()`` IDA shows when it cannot
-    read a held database (``ui_mbox`` with ``mbox_warning``), probed likewise.
+    On Windows and Apple silicon it also intercepts the ``warning()`` IDA shows
+    when it cannot read a held database (``ui_mbox`` with ``mbox_warning``),
+    probed likewise.
     """
 
     _CALLBACK_TYPE = ctypes.CFUNCTYPE(
@@ -285,9 +295,7 @@ class HeldDatabaseHook:
         ]
         libida.unhook_from_notification_point.restype = ctypes.c_int
 
-        # Only Windows refuses to read files another process holds open, and
-        # only there is ``va_list`` known to be a plain pointer to the slots.
-        claim_warnings = sys.platform == "win32"
+        claim_warnings = _va_list_is_pointer()
         captured: list[tuple[int, int | None]] = []
 
         @self._CALLBACK_TYPE
