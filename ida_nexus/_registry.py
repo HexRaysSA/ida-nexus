@@ -472,10 +472,14 @@ def _is_timeout(error: BaseException) -> bool:
     return isinstance(error, (TimeoutError, socket.timeout))
 
 
+def protocol_mismatch(entry: DatabaseInstance) -> bool:
+    return entry.version != PROTOCOL_VERSION
+
+
 def probe_health(
     entry: DatabaseInstance, timeout: float = DEFAULT_TIMEOUT
 ) -> tuple[bool, str | None]:
-    if entry.version != PROTOCOL_VERSION:
+    if protocol_mismatch(entry):
         return (
             False,
             (

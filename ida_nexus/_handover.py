@@ -36,6 +36,7 @@ from ._registry import (
     _reap_locked_record,
     ensure_private_directory,
     find_headless_owner,
+    protocol_mismatch,
 )
 from .paths import WORKER_ENV_VAR, find_ida_executable
 
@@ -169,6 +170,12 @@ def request_headless_handover(
     on_poll: Callable[[], Any] | None = None,
 ) -> tuple[bool, str | None]:
     """Ask a headless worker to save and exit, then wait until its lock clears."""
+    if protocol_mismatch(entry):
+        return (
+            False,
+            f"the headless worker uses unsupported protocol version {entry.version}",
+        )
+
     ok, error = _post_force_shutdown(entry, save=True)
     if not ok:
         return False, error
@@ -346,6 +353,14 @@ class InstanceHandover:
     def claim(self, database: str) -> bool:
         holder = find_headless_owner(database, registry_dir=self._registry_dir)
         if holder is None:
+            return False
+
+        # Do not offer a move that cannot be requested.
+        if protocol_mismatch(holder):
+            self._log(
+                f"{database} stays with headless worker {holder.record_id}: "
+                f"unsupported protocol version {holder.version}"
+            )
             return False
 
         import ida_kernwin
