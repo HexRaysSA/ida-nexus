@@ -292,7 +292,7 @@ def test_dataclass_without_a_match_lists_its_fields() -> None:
 def test_dataclass_listing_includes_its_properties() -> None:
     formatted = failure("string.text")
     assert (
-        "\nStringItem fields: address: ea_t, length: int, internal_type: int\n"
+        "\nStringItem fields: address: ea_t, length: int, internal_type: int"
         in formatted
     )
     assert "\nStringItem properties: contents: bytes, encoding: str, " in formatted

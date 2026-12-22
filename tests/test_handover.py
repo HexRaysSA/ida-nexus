@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import http.client
 import json
 import sys
@@ -14,6 +15,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from ida_nexus._handover import (
+    HeldDatabaseHook,
     InstanceHandover,
     _escape_ida_format,
     open_database_in_new_ida_window,
@@ -344,7 +346,7 @@ def test_instance_handover_claim_and_reopen(
         InstanceIdentity(str(idb), "", backend="idalib", managed=True),
         token="tok",
     )
-    reg.publish(12345)
+    entry = reg.publish(12345)
 
     fake_kernwin = types.SimpleNamespace(
         ASKBTN_YES=1,
@@ -359,10 +361,8 @@ def test_instance_handover_claim_and_reopen(
     monkeypatch.setitem(sys.modules, "ida_kernwin", fake_kernwin)
 
     reopened: list[str] = []
-    monkeypatch.setattr(
-        "ida_nexus._handover.request_headless_handover",
-        lambda entry, **kwargs: (True, None),
-    )
+    request = MagicMock(return_value=(True, None))
+    monkeypatch.setattr("ida_nexus._handover.request_headless_handover", request)
     monkeypatch.setattr(
         "ida_nexus._handover.open_database_in_new_ida_window",
         lambda database, **kwargs: reopened.append(database) or True,
@@ -378,20 +378,29 @@ def test_instance_handover_claim_and_reopen(
         fake_kernwin.ask_buttons.return_value = 0
         assert handover.claim(str(idb)) is True
         handover.on_database_closed()
+        request.assert_not_called()
         assert reopened == []
 
-        # User accepts ("Move to IDA"): percent signs are escaped, reopen on close.
+        # User accepts ("Move to IDA"): percent signs are escaped, and the worker
+        # is left alone until IDA has cancelled its own open.
         fake_kernwin.ask_buttons.return_value = 1
         assert handover.claim(str(idb)) is True
         prompt = fake_kernwin.ask_buttons.call_args.args[4]
         assert _escape_ida_format(str(idb)) in prompt
+        request.assert_not_called()
+        fake_kernwin.show_wait_box.assert_not_called()
+
+        # On close the worker saves and stops, then the database is reopened.
+        handover.on_database_closed()
+        request.assert_called_once()
+        assert request.call_args.args == (entry,)
         fake_kernwin.show_wait_box.assert_called_once()
         fake_kernwin.hide_wait_box.assert_called_once()
-
-        handover.on_database_closed()
+        fake_kernwin.warning.assert_not_called()
         assert reopened == [str(idb)]
-        # Consumed once; a second close does not relaunch.
+        # Consumed once; a second close neither asks again nor relaunches.
         handover.on_database_closed()
+        request.assert_called_once()
         assert reopened == [str(idb)]
     finally:
         reg.release()
@@ -486,7 +495,7 @@ def test_plugin_init_term_refcounts_multiple_providers(
     )
     monkeypatch.setattr(plugin_mod, "_component", None)
     monkeypatch.setattr(plugin_mod, "_component_refs", 0)
-    monkeypatch.setattr(plugin_mod, "current_database_paths", lambda: ("", ""))
+    monkeypatch.setattr(plugin_mod, "current_database_paths", lambda: ("", "", ""))
     monkeypatch.setattr(plugin_mod.InstanceHandover, "install", lambda self: True)
     monkeypatch.setattr(plugin_mod.InstanceHandover, "uninstall", lambda self: None)
     monkeypatch.setenv("IDA_IS_INTERACTIVE", "1")
@@ -507,3 +516,117 @@ def test_plugin_init_term_refcounts_multiple_providers(
     plugin_mod.term()
     assert plugin_mod._component is None
     assert plugin_mod._component_refs == 0
+
+
+_ASK_BUTTONS_CODE = 7
+
+
+class _FakeLibida:
+    """Runs hooks like the kernel: the probe first, then the installed one."""
+
+    def __init__(self) -> None:
+        self.callback: Any = None
+        self.hook_to_notification_point = MagicMock(side_effect=self._hook)
+        self.unhook_from_notification_point = MagicMock(return_value=1)
+
+    def _hook(self, _hook_type: int, callback: Any, _user_data: Any) -> bool:
+        self.callback = callback
+        return True
+
+
+@pytest.mark.parametrize(
+    ("idb", "requested", "expected"),
+    [
+        ("saved.i64", "saved.i64", "saved.i64"),
+        # Never packed: IDA asks to overwrite before it sets the database path.
+        ("", "sample.elf", "sample.elf.i64"),
+        ("", "", None),
+    ],
+)
+def test_hook_finds_the_database_ida_is_opening(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    idb: str,
+    requested: str,
+    expected: str | None,
+) -> None:
+    def in_tmp(name: str) -> str:
+        return str(tmp_path / name) if name else ""
+
+    libida = _FakeLibida()
+    paths = {"idb": in_tmp(idb), "cmd": in_tmp(requested)}
+    fake_kernwin = types.SimpleNamespace(
+        ASKBTN_CANCEL=-1,
+        mbox_warning=3,
+        ask_buttons=lambda *args: libida.callback(None, _ASK_BUTTONS_CODE, None),
+        warning=lambda *args: None,
+        cvar=types.SimpleNamespace(batch=False),
+    )
+    fake_loader = types.SimpleNamespace(
+        PATH_TYPE_IDB="idb", PATH_TYPE_CMD="cmd", get_path=paths.__getitem__
+    )
+    monkeypatch.setitem(sys.modules, "ida_kernwin", fake_kernwin)
+    monkeypatch.setitem(sys.modules, "ida_loader", fake_loader)
+    monkeypatch.setattr("ida_nexus._handover._load_libida", lambda: libida)
+
+    claimed: list[str] = []
+    hook = HeldDatabaseHook(lambda database: claimed.append(database) or True)
+    assert hook.install() is True
+    try:
+        answer = libida.callback(None, _ASK_BUTTONS_CODE, None)
+    finally:
+        hook.uninstall()
+
+    if expected is None:
+        assert claimed == []
+        assert answer == 0
+    else:
+        assert [Path(path) for path in claimed] == [(tmp_path / expected).resolve()]
+        assert answer == fake_kernwin.ASKBTN_CANCEL
+
+
+@pytest.mark.parametrize(
+    ("kind", "idb", "claimed_expected"),
+    [
+        ("warning", "held.i64", True),
+        ("info", "held.i64", False),
+        # Before IDA sets the database path a warning may be about anything.
+        ("warning", "", False),
+    ],
+)
+def test_hook_claims_only_warnings_about_the_database(
+    monkeypatch: pytest.MonkeyPatch, kind: str, idb: str, claimed_expected: bool
+) -> None:
+    kinds = {"info": ctypes.c_int(1), "warning": ctypes.c_int(3)}
+    mbox_code = 9
+    libida = _FakeLibida()
+
+    def show(name: str) -> int:
+        return libida.callback(None, mbox_code, ctypes.addressof(kinds[name]))
+
+    fake_kernwin = types.SimpleNamespace(
+        ASKBTN_CANCEL=-1,
+        mbox_warning=kinds["warning"].value,
+        ask_buttons=lambda *args: libida.callback(None, _ASK_BUTTONS_CODE, None),
+        warning=lambda *args: show("warning"),
+        cvar=types.SimpleNamespace(batch=False),
+    )
+    paths = {"idb": idb, "cmd": "held.elf"}
+    fake_loader = types.SimpleNamespace(
+        PATH_TYPE_IDB="idb", PATH_TYPE_CMD="cmd", get_path=paths.__getitem__
+    )
+    monkeypatch.setitem(sys.modules, "ida_kernwin", fake_kernwin)
+    monkeypatch.setitem(sys.modules, "ida_loader", fake_loader)
+    monkeypatch.setattr("ida_nexus._handover._load_libida", lambda: libida)
+    monkeypatch.setattr("ida_nexus._handover._va_list_is_pointer", lambda: True)
+
+    claimed: list[str] = []
+    hook = HeldDatabaseHook(lambda database: claimed.append(database) or True)
+    assert hook.install() is True
+    try:
+        answer = show(kind)
+    finally:
+        hook.uninstall()
+
+    assert claimed == ([idb] if claimed_expected else [])
+    assert bool(answer) is claimed_expected
