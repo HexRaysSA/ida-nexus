@@ -20,7 +20,7 @@ HOST = "127.0.0.1"
 REGISTRY_DIR = STATE_DIR / "instances"
 SPAWN_DIR = STATE_DIR / "spawn"
 LOG_DIR = STATE_DIR / "logs"
-PROTOCOL_VERSION = 10
+PROTOCOL_VERSION = 11
 DEFAULT_TIMEOUT = 1.0
 # Which IDA process serves the database: the interactive IDA plugin, a worker
 # in the client's Python using idalib, or text-mode IDA in IDA's own Python.

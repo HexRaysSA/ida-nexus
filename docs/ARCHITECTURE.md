@@ -305,7 +305,7 @@ operation.
 
 ## Protocol contract and versioning
 
-`PROTOCOL_VERSION` is currently `10`. It is an exact compatibility version for
+`PROTOCOL_VERSION` is currently `11`. It is an exact compatibility version for
 the private discovery registry and per-database HTTP API. There is no downgrade
 or highest-common-version negotiation: a scanner whose local version differs
 from a lock-held record marks that owner `BLOCKED` before probing HTTP. This is
@@ -353,7 +353,7 @@ All non-streaming request bodies are JSON objects. The operation contracts are:
 | `GET /health?sse=1` | `text/event-stream`; accepts `lease_id`, bounded post-release `keepalive`, and optional positive `idle_timeout` query values. It emits one initial `health` event and heartbeat comments. A timed managed-idalib lease emits `lease_expired` with its timeout before disconnecting when possible. |
 | `GET /idb_events` | `text/event-stream`; accepts subscribers immediately but installs its structured IDB hook only after initial autoanalysis completes. Each `idb_changed` payload is one event containing `event_name`, nanosecond Unix `timestamp`, monotonically increasing `revision`, event-specific fields, and nullable `origin_id`, `operation_id`, and `operation_label`. `origin_id` is an opaque, one-way-derived identity for the executing lease; it supports handle-local event recognition without disclosing the control-capable `lease_id`. The GUI plugin uses `IDA GUI` as the operation label outside `execute_python()` calls, covering direct UI actions and GUI-process background work. The hook is removed after the final subscriber disconnects. A subscriber that exceeds its bounded queue is disconnected rather than receiving an incomplete history. |
 | `POST /release_lease` | `{lease_id}`; idempotently detaches that lease and returns `{"released":true,"shutdown_pending":bool}`. A true `shutdown_pending` commits final zero-keepalive managed shutdown so the client may wait for the lifetime lock to be released. |
-| `POST /reference` | `{query, lease_id?}`; returns `{"ok":true,"result":"..."}`. The server counts the request as active but does not wait for autoanalysis or run an IDA operation. Older servers using protocol 10 may return HTTP 404; the client then asks the user to update ida-nexus in IDA's Python environment. |
+| `POST /reference` | `{query, lease_id?}`; returns `{"ok":true,"result":"..."}`. The server counts the request as active but does not wait for autoanalysis or run an IDA operation. |
 | `POST /execute_python` | `{code, timeout?, lease_id?, operation_id?, operation_label?, persist_globals?, filename?}`; success is `{"ok":true,"result":{"result":...,"stdout":...,"stderr":...}}`. The optional operation label is opaque display text containing 1 to 1024 characters and at least one non-whitespace character. Persistence defaults to false and requires an active lease. Execution does not implicitly wait for autoanalysis. |
 | `POST /cancel_operation` | `{lease_id, operation_id}`; success is `{"ok":true,"result":{"cancelled":bool}}`. Cancellation is lease-scoped and preserves the handle. |
 | `POST /save_database` | `{lease_id?}`; success is `{"ok":true,"result":{"saved":true,"idb_path":...}}`. |
