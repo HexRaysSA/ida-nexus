@@ -110,7 +110,7 @@ class _NexusPluginComponent:
         # If a database is already open (e.g. non-PLUGIN_FIX caller or manual
         # reload), track analysis immediately. For PLUGIN_FIX startup before any
         # database opens, database_inited() creates and hooks the session.
-        idb_path, _exe_path = current_database_paths()
+        idb_path, _exe_path, _id0_path = current_database_paths()
         if idb_path:
             self._ensure_session()
 
