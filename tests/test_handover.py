@@ -344,7 +344,7 @@ def test_instance_handover_claim_and_reopen(
         InstanceIdentity(str(idb), "", backend="idalib", managed=True),
         token="tok",
     )
-    reg.publish(12345)
+    entry = reg.publish(12345)
 
     fake_kernwin = types.SimpleNamespace(
         ASKBTN_YES=1,
@@ -359,10 +359,8 @@ def test_instance_handover_claim_and_reopen(
     monkeypatch.setitem(sys.modules, "ida_kernwin", fake_kernwin)
 
     reopened: list[str] = []
-    monkeypatch.setattr(
-        "ida_nexus._handover.request_headless_handover",
-        lambda entry, **kwargs: (True, None),
-    )
+    request = MagicMock(return_value=(True, None))
+    monkeypatch.setattr("ida_nexus._handover.request_headless_handover", request)
     monkeypatch.setattr(
         "ida_nexus._handover.open_database_in_new_ida_window",
         lambda database, **kwargs: reopened.append(database) or True,
@@ -378,20 +376,29 @@ def test_instance_handover_claim_and_reopen(
         fake_kernwin.ask_buttons.return_value = 0
         assert handover.claim(str(idb)) is True
         handover.on_database_closed()
+        request.assert_not_called()
         assert reopened == []
 
-        # User accepts ("Move to IDA"): percent signs are escaped, reopen on close.
+        # User accepts ("Move to IDA"): percent signs are escaped, and the worker
+        # is left alone until IDA has cancelled its own open.
         fake_kernwin.ask_buttons.return_value = 1
         assert handover.claim(str(idb)) is True
         prompt = fake_kernwin.ask_buttons.call_args.args[4]
         assert _escape_ida_format(str(idb)) in prompt
+        request.assert_not_called()
+        fake_kernwin.show_wait_box.assert_not_called()
+
+        # On close the worker saves and stops, then the database is reopened.
+        handover.on_database_closed()
+        request.assert_called_once()
+        assert request.call_args.args == (entry,)
         fake_kernwin.show_wait_box.assert_called_once()
         fake_kernwin.hide_wait_box.assert_called_once()
-
-        handover.on_database_closed()
+        fake_kernwin.warning.assert_not_called()
         assert reopened == [str(idb)]
-        # Consumed once; a second close does not relaunch.
+        # Consumed once; a second close neither asks again nor relaunches.
         handover.on_database_closed()
+        request.assert_called_once()
         assert reopened == [str(idb)]
     finally:
         reg.release()
