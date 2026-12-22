@@ -48,7 +48,7 @@ from .errors import (
     NoDatabaseInstanceError,
     WorkerStartError,
 )
-from .paths import _find_console_script
+from .paths import WORKER_ENV_VAR, _find_console_script
 
 
 @dataclass(frozen=True)
@@ -220,7 +220,9 @@ def spawn_worker(
         if backend == "idat":
             # IDA's text UI runs without a terminal only when told so.
             environment["TVHEADLESS"] = "1"
+            environment[WORKER_ENV_VAR] = "1"
         else:
+            environment.pop(WORKER_ENV_VAR, None)
             hidden = False
         spawn_environment["env"] = environment
 
@@ -245,6 +247,8 @@ def spawn_worker(
         environment = dict(os.environ)
         popen_options["env"] = environment
     environment[_STARTUP_GUARD_ENV] = str(startup_guard)
+    if backend != "gui":
+        environment[WORKER_ENV_VAR] = "1"
     try:
         fd = os.open(console_log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "ab") as console:

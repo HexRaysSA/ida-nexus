@@ -472,10 +472,14 @@ def _is_timeout(error: BaseException) -> bool:
     return isinstance(error, (TimeoutError, socket.timeout))
 
 
+def protocol_mismatch(entry: DatabaseInstance) -> bool:
+    return entry.version != PROTOCOL_VERSION
+
+
 def probe_health(
     entry: DatabaseInstance, timeout: float = DEFAULT_TIMEOUT
 ) -> tuple[bool, str | None]:
-    if entry.version != PROTOCOL_VERSION:
+    if protocol_mismatch(entry):
         return (
             False,
             (
@@ -674,6 +678,36 @@ def find_gui_owner(
             acquirable = lock.try_acquire()
         except OSError:
             acquirable = False  # can't probe the lock; assume the owner is live
+        finally:
+            lock.close()
+        if acquirable:
+            continue  # stale record: the owning process is gone
+        return entry
+    return None
+
+
+def find_headless_owner(
+    idb_path: str | os.PathLike[str],
+    registry_dir: str | os.PathLike[str] | None = None,
+) -> DatabaseInstance | None:
+    """Return a live registered headless record that owns ``idb_path``, or None.
+
+    Mirrors :func:`find_gui_owner` for non-GUI backends (``idalib`` and
+    ``idat``): reads records on disk without HTTP probing and confirms liveness
+    through the record's exclusive lifetime lock.
+    """
+    directory = ensure_private_directory(
+        REGISTRY_DIR if registry_dir is None else registry_dir
+    )
+    key = idb_key(idb_path)
+    for entry in read_records(directory):
+        if entry.backend == "gui" or entry.idb_key != key:
+            continue
+        lock = FileLock(directory / f"{entry.record_id}.lock")
+        try:
+            acquirable = lock.try_acquire()
+        except OSError:
+            acquirable = False
         finally:
             lock.close()
         if acquirable:

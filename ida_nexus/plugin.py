@@ -15,14 +15,22 @@ from typing import Any
 import ida_kernwin
 import idaapi
 
+from ._handover import InstanceHandover
 from ._registry import find_gui_owner
 from ._session import NexusSession, current_database_paths
+from .paths import WORKER_ENV_VAR
 
 
 class _ReadyToRunHook(ida_kernwin.UI_Hooks):
     def __init__(self, component: _NexusPluginComponent) -> None:
         super().__init__()
         self.component = component
+
+    def database_inited(self, is_new_database: int, idc_script: str) -> None:
+        try:
+            self.component.on_database_inited()
+        except Exception as exc:  # noqa: BLE001 -- IDA startup may raise SWIG errors
+            self.component.log(f"failed to initialize database hooks: {exc}")
 
     def ready_to_run(self) -> None:
         try:
@@ -41,16 +49,35 @@ class _ReadyToRunHook(ida_kernwin.UI_Hooks):
         self.component.reconcile_autoanalysis()
         self.component.sync_database_paths()
 
+    def database_closed(self) -> None:
+        try:
+            self.component.on_database_closed()
+        except Exception as exc:  # noqa: BLE001 -- best-effort teardown
+            self.component.log(f"failed during database close: {exc}")
+
 
 class _NexusPluginComponent:
     def __init__(self, *, owner: str) -> None:
         self.owner = owner
         self.session: NexusSession | None = None
         self._ui_hook: _ReadyToRunHook | None = None
+        self._handover: InstanceHandover | None = None
         self._external_registration = False
 
     def log(self, message: str) -> None:
         ida_kernwin.msg(f"[{self.owner}] {message}\n")
+
+    def _ensure_session(self) -> NexusSession:
+        if self.session is None:
+            session = NexusSession(
+                backend="gui",
+                managed=False,
+                unattributed_operation_label="IDA GUI",
+                log=self.log,
+            )
+            session.hook_analysis()
+            self.session = session
+        return self.session
 
     def init(self) -> bool:
         # IDA's idalib UI compatibility shim reports is_idaq(), hence both checks.
@@ -67,21 +94,34 @@ class _NexusPluginComponent:
             self.log("IDA 9.4 or newer is required")
             return False
 
-        session = NexusSession(
-            backend="gui",
-            managed=False,
-            unattributed_operation_label="IDA GUI",
-            log=self.log,
-        )
-        # The GUI kernel is final once plugins load, so track analysis from here.
-        session.hook_analysis()
-        self.session = session
+        # Intercept IDA's crash-recovery prompt when opening a database already
+        # held by a headless Nexus worker, before any database is open.
+        title = "IDA MCP" if self.owner == "ida-mcp" else "IDA Nexus"
+        handover = InstanceHandover(log=self.log, title=title)
+        try:
+            if handover.install():
+                self._handover = handover
+            else:
+                self.log("Headless-to-GUI database handover unavailable")
+        except Exception as exc:  # noqa: BLE001 -- best-effort native hook
+            self.log(f"Headless-to-GUI database handover unavailable: {exc}")
+
+        # If a database is already open (e.g. non-PLUGIN_FIX caller or manual
+        # reload), track analysis immediately. For PLUGIN_FIX startup before any
+        # database opens, database_inited() creates and hooks the session.
+        idb_path, _exe_path = current_database_paths()
+        if idb_path:
+            self._ensure_session()
+
         # IDA's SWIG stubs model hook constructors with spurious arguments.
         hook_type: Any = _ReadyToRunHook
         ui_hook = hook_type(self)
         ui_hook.hook()
         self._ui_hook = ui_hook
         return True
+
+    def on_database_inited(self) -> None:
+        self._ensure_session()
 
     def reconcile_autoanalysis(self) -> None:
         if self.session is not None:
@@ -95,9 +135,7 @@ class _NexusPluginComponent:
                 self.log(f"failed to refresh database registration: {exc}")
 
     def start_server(self) -> None:
-        session = self.session
-        if session is None:
-            raise RuntimeError("IDA Nexus plugin component is not initialized")
+        session = self._ensure_session()
         if session.server is not None or self._external_registration:
             return
         self.reconcile_autoanalysis()
@@ -116,6 +154,15 @@ class _NexusPluginComponent:
         session.start(autoanalysis=False)
         self.log("Database registered successfully!")
 
+    def on_database_closed(self) -> None:
+        session, self.session = self.session, None
+        self._external_registration = False
+        if session is not None:
+            session.stop()
+            session.release()
+        if self._handover is not None:
+            self._handover.on_database_closed()
+
     def run(self, *, caller: str) -> None:
         attribution = f" (initialized by {self.owner})" if caller != self.owner else ""
         server = self.session.server if self.session is not None else None
@@ -129,6 +176,9 @@ class _NexusPluginComponent:
 
     def term(self) -> None:
         global _pending_release
+        handover, self._handover = self._handover, None
+        if handover is not None:
+            handover.uninstall()
         if self._ui_hook is not None:
             self._ui_hook.unhook()
             self._ui_hook = None
@@ -153,6 +203,7 @@ class _NexusPluginComponent:
 
 
 _component: _NexusPluginComponent | None = None
+_component_refs = 0
 _pending_release: NexusSession | None = None
 
 
@@ -160,11 +211,14 @@ def init(*, owner: str) -> bool:
     """Initialize the shared GUI integration once.
 
     The first successful caller supplies both the owner name and lifecycle log
-    prefix. Later callers are no-ops and return ``True``.
+    prefix. Later callers increment the reference count and return ``True`` so
+    a non-``PLUGIN_FIX`` provider unloading on database close cannot tear down
+    a ``PLUGIN_FIX`` provider's hooks.
     """
 
-    global _component, _pending_release
+    global _component, _component_refs, _pending_release
     if _component is not None:
+        _component_refs += 1
         return True
     if not owner.strip():
         raise ValueError("owner must not be empty")
@@ -182,6 +236,7 @@ def init(*, owner: str) -> bool:
     if not initialized:
         return False
     _component = component
+    _component_refs = 1
     return True
 
 
@@ -205,15 +260,26 @@ def run(*, caller: str) -> None:
 
 
 def term() -> None:
-    """Tear down the shared GUI integration once."""
+    """Tear down the shared GUI integration when the last provider unloads."""
 
-    global _component
+    global _component, _component_refs
+    if _component is None:
+        return
+    if _component_refs > 1:
+        _component_refs -= 1
+        return
+    _component_refs = 0
     component, _component = _component, None
-    if component is not None:
-        component.term()
+    component.term()
 
 
 def is_interactive_gui() -> bool:
     """True only for the Qt GUI, never idat or idalib."""
 
+    if os.environ.get(WORKER_ENV_VAR) == "1":
+        return False
+    kernwin: Any = ida_kernwin
+    is_library = getattr(kernwin, "is_ida_library", None)
+    if callable(is_library) and is_library(None, 0, None):
+        return False
     return bool(ida_kernwin.is_idaq() and os.environ.get("IDA_IS_INTERACTIVE") == "1")
